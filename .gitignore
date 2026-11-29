@@ -1,0 +1,39 @@
+# Upstream clone & large firmware / disk images (never commit redistributed images)
+galaxy-watch-wearos/
+release/
+devbuild/
+blobs/
+*.img
+*.img.gz
+*.sqfs
+*.tar
+*.tar.md5
+*.tar.gz
+*.zip
+*.bin
+*.raw
+
+# Secrets, Wi-Fi credentials, and local watch configs
+*ssid*
+*pass*
+*.key
+*.pem
+wpa.conf
+wpa_supplicant.conf
+r800-watch.toml
+.env
+.env.*
+
+# Rust / build artifacts
+target/
+Cargo.lock
+build/out/
+*.log
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
