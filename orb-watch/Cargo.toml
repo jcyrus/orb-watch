@@ -1,0 +1,29 @@
+[package]
+name = "orb-watch"
+version = "0.1.0"
+edition = "2021"
+description = "Lean Alpine Linux + Rust hybrid minimalist watch and Push-to-Talk AI orb for Samsung Galaxy Watch SM-R800"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+evdev = { version = "0.12", features = ["tokio"] }
+fontdue = "0.9"
+futures-util = "0.3"
+libc = "0.2"
+memmap2 = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json", "multipart"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "process", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

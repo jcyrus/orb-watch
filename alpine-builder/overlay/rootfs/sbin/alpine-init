@@ -1,0 +1,93 @@
+#!/bin/sh
+# Lean PID 1 init for orb-watch on Alpine Linux aarch64 (SM-R800).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export TERM=xterm-256color
+
+log() { echo "<0>orb-init: $*" > /dev/kmsg; }
+
+mkdir -p /proc /sys /dev/pts /run /tmp /var/run/wpa_supplicant
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs -o mode=755 tmpfs /run 2>/dev/null || true
+mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+
+hostname orb-watch
+
+# Allow FB_BLANK_POWERDOWN to actually sleep the AMOLED panel while fb0 stays open
+echo 0 > /sys/module/decon/parameters/r800_keep_panel_on 2>/dev/null || true
+
+# Safety watchdog feeder: pets for 180s while networking comes up; disabled once /run/boot-ok exists
+(
+    n=0
+    while [ ! -f /run/boot-ok ] && [ "$n" -lt 18 ]; do
+        echo pet > /proc/r800_deadman 2>/dev/null || true
+        n=$((n + 1))
+        sleep 10
+    done
+) &
+
+# Expand p18 rootfs to full partition size on first boot
+if [ ! -f /etc/.rootfs-resized ] && command -v resize2fs >/dev/null 2>&1; then
+    resize2fs /dev/mmcblk0p18 >/tmp/resize2fs.log 2>&1 && touch /etc/.rootfs-resized || true
+fi
+
+# ---- Network (Wi-Fi) ----
+ip link set lo up
+for i in $(seq 1 20); do
+    [ -d /sys/class/net/wlan0 ] && break
+    sleep 1
+done
+
+if [ -d /sys/class/net/wlan0 ]; then
+    ip link set wlan0 up
+    if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+        wpa_supplicant -B -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
+            >/tmp/wpa.log 2>&1 || log "wpa_supplicant failed"
+        udhcpc -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1 &
+    fi
+fi
+
+# ---- SSH (Dropbear, key-only auth) ----
+mkdir -p /etc/dropbear
+dropbear -R -s -E -p 22 >/tmp/dropbear.log 2>&1 &
+log "dropbear SSH started on :22"
+
+# Wait briefly for IP, then sync NTP time (required for TLS & minimalist clock) and disarm deadman
+(
+    for i in $(seq 1 30); do
+        if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+            IP=$(ip -4 addr show wlan0 | awk '/inet /{print $2; exit}')
+            log "wlan0 ready: $IP"
+            ntpd -n -q -p pool.ntp.org >/tmp/ntp.log 2>&1 || true
+            touch /run/boot-ok
+            echo off > /proc/r800_deadman 2>/dev/null || true
+            log "boot-ok, watchdog disarmed"
+            exit 0
+        fi
+        sleep 1
+    done
+    # Even if away from known Wi-Fi, disarm watchdog so watch works offline as a clock
+    touch /run/boot-ok
+    echo off > /proc/r800_deadman 2>/dev/null || true
+    log "offline boot-ok, watchdog disarmed"
+) &
+
+# ---- orb-watch Rust daemon (respawn loop) ----
+if [ -x /usr/local/bin/orb-watch ]; then
+    (
+        while :; do
+            /usr/local/bin/orb-watch >>/tmp/orb-watch.log 2>&1
+            log "orb-watch exited rc=$?, restarting in 2s"
+            sleep 2
+        done
+    ) &
+else
+    log "orb-watch binary not yet installed at /usr/local/bin/orb-watch (SSH ready)"
+fi
+
+# Reap zombies forever
+while :; do
+    sleep 60
+done

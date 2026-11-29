@@ -51,8 +51,9 @@ S-Boot (combination) ─▶ p11 Linux 4.19 ARM64 ─▶ p17 start.sh (wpcd, fact
 |---|---|
 | Combination bootloader + Linux 4.19 kernel + `netodin.py` wireless flash verified | Done |
 | Architecture, hardware interfaces, ALSA routes & Rust stack documented | Done ([`ALPINE_RUST_PLAN.md`](ALPINE_RUST_PLAN.md)) |
+| Project scaffolded (`alpine-builder/` + `orb-watch/` Rust codebase) | Done |
 | Phase 0–2: Extract ~5 MB hardware blobs, build Alpine `user.img` + `rootfs.img`, flash once | Next |
-| Phase 3–4: Cross-compile `orb-watch` Rust app (hybrid clock + Gemini Live PTT) | Planned |
+| Phase 3–4: Cross-compile `orb-watch` (`cargo-zigbuild`) & deploy over SSH (`deploy.sh`) | Ready |
 
 ---
 
@@ -61,11 +62,27 @@ S-Boot (combination) ─▶ p11 Linux 4.19 ARM64 ─▶ p17 start.sh (wpcd, fact
 ```text
 orb-watch/
 ├── README.md
-├── ALPINE_RUST_PLAN.md          # Complete self-contained blueprint & phased checklist
+├── ALPINE_RUST_PLAN.md              # Complete self-contained blueprint & phased checklist
+├── alpine-builder/                  # One-time Alpine aarch64 flash image builder (p17 + p18)
+│   ├── README.md
+│   ├── extract-blobs.sh             # Extracts ~5 MB fw/wpcd/busybox from R800-WearOS.tar.md5
+│   ├── build-images.sh              # Builds user.img + rootfs.img -> r800-alpine-base.tar.md5
+│   └── overlay/
+│       ├── p17/start.sh             # Boot glue (wdownload recovery, wpcd, factory MAC, fb0 holder)
+│       └── rootfs/                  # /sbin/alpine-init, ALSA audio-ctl.sh, wdownload.c, *.example configs
+├── orb-watch/                       # Lean pure-Rust static binary (aarch64-unknown-linux-musl)
+│   ├── Cargo.toml
+│   ├── deploy.sh                    # Cross-compile + scp + remote restart over SSH
+│   └── src/
+│       ├── main.rs                  # Hybrid dock/wrist event loop + PTT orchestrator
+│       ├── config.rs                # /etc/orb-watch.toml loader
+│       ├── hw/                      # fb.rs (/dev/fb0), input.rs (evdev), power.rs, audio.rs (ALSA pipes)
+│       ├── ui/                      # clock.rs (digital/analog + burn-in shift), ai_orb.rs (waveform/transcript)
+│       └── ai/                      # gemini_live.rs (WSS native audio), groq.rs (fallback stub)
 ├── docs/
-│   └── WEAROS_FLASH_PLAN.md     # Archived initial Wear OS dev-mode install notes
+│   └── WEAROS_FLASH_PLAN.md         # Archived initial Wear OS dev-mode install notes
 └── tools/
-    └── wearos-dev/              # Clean helper scripts from the initial Wear OS dev flash
+    └── wearos-dev/                  # Clean helper scripts from the initial Wear OS dev flash
         ├── mkdev_userimg.sh
         └── repack.py
 ```

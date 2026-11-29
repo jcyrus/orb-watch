@@ -1,0 +1,19 @@
+# Copy to /etc/orb-watch.toml on the watch (chmod 600). Never commit real API keys!
+
+[display]
+wrist_sleep_secs = 10
+wrist_brightness = 110
+dock_brightness = 28
+dock_rotation = 1          # 0=0°, 1=90° CW (upright on Samsung wireless dock), 2=180°, 3=270°
+default_face = "digital"   # "digital" | "analog"
+
+[audio]
+speaker_volume = 0.85      # 0.0..1.5 software gain applied before aplay
+audio_ctl = "/usr/local/bin/audio-ctl.sh"
+
+[ai]
+provider = "gemini_live"   # "gemini_live" | "groq"
+api_key = "REPLACE_WITH_GOOGLE_AI_STUDIO_API_KEY"
+model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+voice = "Aoede"
+system_prompt = "You are orb-watch, a concise wrist and desk voice assistant. Answer clearly in 1-2 short spoken sentences."
