@@ -20,6 +20,7 @@ blobs/
 *.pem
 wpa.conf
 wpa_supplicant.conf
+orb-watch.toml
 r800-watch.toml
 .env
 .env.*

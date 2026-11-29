@@ -1,4 +1,4 @@
-# Pure Alpine Linux + Lean Rust AI Watch (`r800-alpine`)
+# `orb-watch`: Pure Alpine Linux + Lean Rust AI Watch (SM-R800)
 
 **Target Hardware:** Samsung Galaxy Watch 46 mm Bluetooth (**SM-R800**, Exynos 9110 dual-core ARM64, 768 MB RAM, 4 GB eMMC, 360×360 round AMOLED, physical rotating bezel, speaker + DMIC, haptics, wireless charging)  
 **Starting State (2026-11-30):** Watch is already running the `galaxy-watch-wearos` custom Linux 4.19 ARM64 kernel (`p11`), Samsung combination bootloader (`sboot.bin`), and untouched recovery (`p12` — Download Wireless works over `netodin.py`).  
@@ -97,7 +97,7 @@ amixer -c 0 sset 'DMIC1 Switch' 0
 | **Apple Silicon macOS (M1–M4)** | Good: pack `ext4` images inside Docker/OrbStack (`linux/arm64`, **native speed, no QEMU**), then run `netodin.py` natively on macOS Wi-Fi. | Awesome: native `cargo-zigbuild`, plus native-speed `alpine` `arm64` Docker testing. | **#2 (Great for Phase 2)** |
 | **Windows PC + WSL2** | Works: pack `ext4` images in WSL2, run `netodin.py` from Windows PowerShell (already verified working on this PC). | Good: native Windows Rust + `cargo-zigbuild` + OpenSSH. | **#3 (Solid fallback)** |
 
-**Recommended workflow:** Move this entire `watch_mod/` directory (via Git or zip) to your **Linux laptop** or **Apple Silicon Mac**. Once Phase 2 (`netodin.py` flash) succeeds once, **you never need `netodin.py` again** unless you break `start.sh` — all app development is `cargo zigbuild` → `scp` → `rc-service r800-watch restart`.
+**Recommended workflow:** Move this entire `watch_mod/` directory (via Git or zip) to your **Linux laptop** or **Apple Silicon Mac**. Once Phase 2 (`netodin.py` flash) succeeds once, **you never need `netodin.py` again** unless you break `start.sh` — all app development is `cargo zigbuild` → `scp` → `rc-service orb-watch restart`.
 
 ---
 
@@ -113,7 +113,7 @@ amixer -c 0 sset 'DMIC1 Switch' 0
   ```
   wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<API_KEY>
   ```
-* **Model:** Configure in `/etc/r800-watch.toml` (e.g., `models/gemini-2.5-flash-native-audio-preview-12-2025` or latest Live model shown in AI Studio docs).
+* **Model:** Configure in `/etc/orb-watch.toml` (e.g., `models/gemini-2.5-flash-native-audio-preview-12-2025` or latest Live model shown in AI Studio docs).
 * **Audio Math (Exact Integer Ratios — Zero Heavy Resampler Needed!):**
   * **Watch Mic → Gemini:** `arecord` produces **48 kHz stereo S16_LE** (mono on left channel) → take left channel, 3-sample average decimation → **16 kHz mono S16_LE** (`audio/pcm;rate=16000`), base64-chunked in ~100 ms frames over WebSocket.
   * **Gemini → Watch Speaker:** Gemini streams **24 kHz mono S16_LE** base64 chunks + output transcription text → 2:1 linear interpolation + duplicate to L/R stereo → **48 kHz stereo S16_LE** piped straight into `aplay -D hw:0,0`.
@@ -127,14 +127,14 @@ amixer -c 0 sset 'DMIC1 Switch' 0
 
 ---
 
-## 4. Lean Rust Stack (`r800-watch`)
+## 4. Lean Rust Stack (`orb-watch`)
 
 Target: **`aarch64-unknown-linux-musl`** → single **~4–7 MB static binary**, **~6–12 MB RAM**, **zero C library dependencies** (no OpenSSL, no `libasound` FFI!).
 
 ### Crate Selection (`Cargo.toml`)
 ```toml
 [package]
-name = "r800-watch"
+name = "orb-watch"
 version = "0.1.0"
 edition = "2021"
 
@@ -178,15 +178,15 @@ strip = true
   cargo zigbuild --target aarch64-unknown-linux-musl --release
   ```
 
-### Module Structure (`r800-watch/`)
+### Module Structure (`orb-watch/`)
 ```text
-r800-watch/
+orb-watch/
 ├── Cargo.toml
 ├── assets/
 │   └── font.ttf                # Embedded via include_bytes!
 └── src/
     ├── main.rs                 # Event loop + state machine + watchdog/power polling
-    ├── config.rs               # /etc/r800-watch.toml loader
+    ├── config.rs               # /etc/orb-watch.toml loader
     ├── hw/
     │   ├── fb.rs               # /dev/fb0 mmap, 0°/90° rotation, FBIOPAN_DISPLAY, FBIOBLANK, brightness
     │   ├── input.rs            # evdev watcher (gpio_keys, s2mpw02-power-keys, tizen_detent, touch)
@@ -255,7 +255,7 @@ You do **not** need Samsung's combination firmware or Wear OS images after extra
    * Starts **Dropbear SSH** (or OpenSSH) with your SSH public key in `/root/.ssh/authorized_keys` (passwordless key auth, zero typing on watch!).
    * Syncs time via `ntpd -n -q -p pool.ntp.org` (critical for TLS certificates & clock!).
    * Disables/hands off `/proc/r800_deadman` once `wlan0` has an IP and SSH is listening.
-   * Sets `/sys/module/decon/parameters/r800_keep_panel_on` to `0` and starts `/usr/local/bin/r800-watch` under a lightweight respawn loop.
+   * Sets `/sys/module/decon/parameters/r800_keep_panel_on` to `0` and starts `/usr/local/bin/orb-watch` under a lightweight respawn loop.
 
 ### Alpine Packages to Pre-Install in `rootfs.img`
 From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
@@ -302,8 +302,8 @@ From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
   - [ ] Run ALSA mixer enable commands → test `arecord -D hw:0,9 -f S16_LE -r 48000 -c 2 -d 3 /tmp/test.wav` → `aplay -D hw:0,0 /tmp/test.wav` (verify mic gain & speaker clarity, then disable both mixer switches).
   - [ ] Confirm `wpcd` is running and watch charges >5 min on wireless puck without red LED.
 
-### Phase 3 — Rust Display, Input & Minimalist Hybrid Clock (`r800-watch` v0.1)
-- [ ] Initialize `r800-watch/` Cargo workspace and verify cross-compile:
+### Phase 3 — Rust Display, Input & Minimalist Hybrid Clock (`orb-watch` v0.1)
+- [ ] Initialize `orb-watch/` Cargo workspace and verify cross-compile:
   ```bash
   cargo zigbuild --target aarch64-unknown-linux-musl --release
   ```
@@ -316,13 +316,13 @@ From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
   * Bezel cycles faces/brightness.
 - [ ] Deploy via 1-line script (`./deploy.sh <watch-ip>` = `cargo zigbuild` + `scp` + `ssh ... restart`).
 
-### Phase 4 — Push-to-Talk Audio & Gemini Live AI (`r800-watch` v0.2)
+### Phase 4 — Push-to-Talk Audio & Gemini Live AI (`orb-watch` v0.2)
 - [ ] Implement `hw/audio.rs`:
   * Turn on/off ALSA mic & speaker mixer paths cleanly via `amixer`.
   * Capture 48 kHz stereo PCM from `arecord` → compute live RMS level (0.0–1.0) → 3:1 integer downsample to 16 kHz mono PCM.
   * Accept 24 kHz mono PCM → 2:1 integer upsample + volume scaling → stereo 48 kHz PCM into `aplay`.
 - [ ] Implement `ai/gemini_live.rs`:
-  * Load API key, model, voice, and concise watch system prompt from `/etc/r800-watch.toml`.
+  * Load API key, model, voice, and concise watch system prompt from `/etc/orb-watch.toml`.
   * Connect `WSS` via `tokio-tungstenite` (`rustls`), send `setup` message (`responseModalities: ["AUDIO"]`, `outputAudioTranscription: {}`).
   * Stream 100 ms base64 `audio/pcm;rate=16000` chunks while Top button is held; send end-of-turn on release.
   * Stream incoming `audio/pcm;rate=24000` chunks directly to `hw/audio.rs` playback while updating the on-screen transcript buffer.
@@ -336,7 +336,7 @@ From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
 - [ ] Add multi-network `wpa_supplicant.conf` support (home Wi-Fi + phone hotspot).
 - [ ] Add battery-friendly Wi-Fi power save (`iw dev wlan0 set power_save on`) when in wrist mode and off when docked/active.
 - [ ] Add clean crash-respawn + error banner on screen (e.g., "No Wi-Fi" / "API timeout") so it never freezes silently.
-- [ ] Optional: keep rootfs read-only + `overlayfs` (with `/etc/r800-watch.toml` on writable `p17`) so sudden battery drain never corrupts `ext4`.
+- [ ] Optional: keep rootfs read-only + `overlayfs` (with `/etc/orb-watch.toml` on writable `p17`) so sudden battery drain never corrupts `ext4`.
 
 ---
 
