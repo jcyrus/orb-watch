@@ -338,6 +338,7 @@ From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
 - [ ] Add battery-friendly Wi-Fi power save (`iw dev wlan0 set power_save on`) when in wrist mode and off when docked/active.
 - [ ] Add clean crash-respawn + error banner on screen (e.g., "No Wi-Fi" / "API timeout") so it never freezes silently.
 - [ ] Optional: keep rootfs read-only + `overlayfs` (with `/etc/orb-watch.toml` on writable `p17`) so sudden battery drain never corrupts `ext4`.
+  * **Decision:** replaced by a graceful low-battery shutdown in `orb-watch` (`hw/power.rs`). The rootfs is already `rw,noatime` with logs on tmpfs, so ext4 journaling covers abrupt power loss, while a read-only overlay would complicate every deploy and `apk add`. Tiers (off charger, 2 consecutive readings): ≤10% banner + haptic, ≤7% Push-to-Talk refused, ≤4% or <3.45 V → 3 s "SHUTTING DOWN" (dock to cancel) → `sync` → remount `/` read-only (sysrq fallback) → power off.
 
 ---
 

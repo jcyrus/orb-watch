@@ -34,6 +34,8 @@ pub enum ScreenView {
     Clock(ClockFace),
     Ai { phase: AiPhase, rms: f32, tick: u32 },
     Transcript { scroll: i32 },
+    /// Critical battery countdown before graceful poweroff.
+    Shutdown,
 }
 
 pub struct Renderer {
@@ -75,6 +77,11 @@ impl Renderer {
             }
             ScreenView::Transcript { scroll } => {
                 ai_orb::draw_transcript(&mut self.pixmap, self.font.as_ref(), last_reply, *scroll);
+            }
+            ScreenView::Shutdown => {
+                draw_arc(&mut self.pixmap, 180.0, 180.0, 150.0, 0.0, 0.999, 8.0, Color::from_rgba8(235, 80, 70, 230));
+                draw_text_centered(&mut self.pixmap, self.font.as_ref(), "LOW BATTERY", 180.0, 160.0, 28.0, (255, 190, 185));
+                draw_text_centered(&mut self.pixmap, self.font.as_ref(), "SHUTTING DOWN", 180.0, 204.0, 20.0, (220, 160, 160));
             }
         }
 

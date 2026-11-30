@@ -6,7 +6,7 @@ export TERM=xterm-256color
 
 log() { echo "<0>orb-init: $*" > /dev/kmsg; }
 
-trap 'log "poweroff requested"; sync; poweroff -f' USR1
+trap 'log "poweroff requested"; sync; mount -o remount,ro / 2>/dev/null || { echo s > /proc/sysrq-trigger; echo u > /proc/sysrq-trigger; }; sync; poweroff -f' USR1
 trap 'log "reboot requested"; sync; reboot -f' TERM INT USR2
 
 mkdir -p /proc /sys /dev/pts /run /tmp

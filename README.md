@@ -54,7 +54,7 @@ S-Boot (combination) ─▶ p11 Linux 4.19 ARM64 ─▶ p17 start.sh (wpcd, fact
 | Project scaffolded (`alpine-builder/` + `orb-watch/` Rust codebase) | Done |
 | Phase 0–2 (`alpine-builder` + one-time `netodin.py` flash + hardware bring-up) | **Done** |
 | Phase 3–4 (`orb-watch` Rust UI, `evdev` inputs, ALSA audio, `models/gemini-3.8-live` PTT voice) | **Done** |
-| Phase 5 (Wi-Fi power save, offline/timeout UX, log rotation) | **Done** |
+| Phase 5 (Wi-Fi power save, offline/timeout UX, log rotation, graceful low-battery shutdown) | **Done** |
 
 ---
 

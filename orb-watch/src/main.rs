@@ -8,7 +8,9 @@ use crate::config::{Config, DEFAULT_CONFIG_PATH};
 use crate::hw::audio::{MicCapture, SpeakerPlayer};
 use crate::hw::fb::Framebuffer;
 use crate::hw::input::{spawn_input_watchers, InputEvent};
-use crate::hw::power::{read_power_state, set_wifi_power_save, vibrate_ms};
+use crate::hw::power::{
+    battery_level, graceful_poweroff, read_power_state, set_wifi_power_save, vibrate_ms, BatteryLevel,
+};
 use crate::ui::{AiPhase, ClockFace, Renderer, ScreenView};
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -41,6 +43,10 @@ async fn main() -> Result<()> {
     let mut error_until: Option<Instant> = None;
     let mut wifi_power_save: Option<bool> = None;
     let mut turn_got_audio = false;
+    // Low-battery tiers: escalate only after 2 identical consecutive readings, relax immediately
+    let mut batt_level = BatteryLevel::Ok;
+    let mut last_raw_level = BatteryLevel::Ok;
+    let mut shutdown_at: Option<Instant> = None;
 
     // Active Push-to-Talk state
     let mut ptt_mic: Option<MicCapture> = None;
@@ -75,6 +81,9 @@ async fn main() -> Result<()> {
                     });
                     dirty = true;
                 }
+                if shutdown_at.is_some() {
+                    continue;
+                }
 
                 match ev {
                     InputEvent::TopDown => {
@@ -95,6 +104,16 @@ async fn main() -> Result<()> {
                                 vibrate_ms(60);
                                 fb.set_brightness(cfg.display.wrist_brightness);
                                 last_reply = "NO WI-FI".to_string();
+                                view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
+                                error_until = Some(Instant::now() + Duration::from_secs(3));
+                                dirty = true;
+                                continue;
+                            }
+
+                            if batt_level >= BatteryLevel::NoAi {
+                                vibrate_ms(60);
+                                fb.set_brightness(cfg.display.wrist_brightness);
+                                last_reply = "LOW BATTERY, CHARGE TO TALK".to_string();
                                 view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
                                 error_until = Some(Instant::now() + Duration::from_secs(3));
                                 dirty = true;
@@ -213,6 +232,7 @@ async fn main() -> Result<()> {
                             ScreenView::Ai { .. } => {
                                 volume = (volume + if delta > 0 { 0.1 } else { -0.1 }).clamp(0.2, 1.5);
                             }
+                            ScreenView::Shutdown => {}
                         }
                         dirty = true;
                     }
@@ -322,6 +342,54 @@ async fn main() -> Result<()> {
                 power = read_power_state();
                 let ai_busy = ptt_mic.is_some() || ai_events_rx.is_some() || speaker.is_some();
                 sync_wifi_power_save(&mut wifi_power_save, !power.docked && !ai_busy);
+
+                let raw_level = battery_level(&power);
+                let prev_level = batt_level;
+                if raw_level < batt_level || raw_level == last_raw_level {
+                    batt_level = raw_level;
+                }
+                last_raw_level = raw_level;
+                if batt_level != prev_level {
+                    eprintln!(
+                        "[power] battery {prev_level:?} -> {batt_level:?} ({}%, {} mV, docked={})",
+                        power.battery_pct, power.voltage_mv, power.docked
+                    );
+                    dirty = true;
+                    if batt_level > prev_level && batt_level != BatteryLevel::Critical {
+                        vibrate_ms(40);
+                    }
+                }
+
+                if batt_level == BatteryLevel::Critical && shutdown_at.is_none() {
+                    if let Some(mic) = ptt_mic.take() {
+                        mic.stop().await;
+                    }
+                    ptt_mic_rx = None;
+                    ptt_audio_tx = None;
+                    if let Some(spk) = speaker.take() {
+                        spk.abort().await;
+                    }
+                    if let Some(h) = ai_task.take() {
+                        h.abort();
+                    }
+                    ai_events_rx = None;
+                    error_until = None;
+                    bottom_sleep_deadline = None;
+                    vibrate_ms(120);
+                    let _ = fb.set_power(true);
+                    fb.set_brightness(cfg.display.wrist_brightness);
+                    view = ScreenView::Shutdown;
+                    shutdown_at = Some(Instant::now() + Duration::from_secs(3));
+                    last_activity = Instant::now();
+                    dirty = true;
+                    eprintln!("[power] critical battery: shutting down in 3s (dock to cancel)");
+                } else if batt_level != BatteryLevel::Critical && shutdown_at.is_some() {
+                    shutdown_at = None;
+                    view = ScreenView::Clock(face);
+                    dirty = true;
+                    eprintln!("[power] shutdown cancelled ({batt_level:?})");
+                }
+
                 if power.docked != prev_dock {
                     dock_bright = false;
                     bottom_sleep_deadline = None;
@@ -343,6 +411,7 @@ async fn main() -> Result<()> {
                     && ptt_mic.is_none()
                     && ai_events_rx.is_none()
                     && bottom_sleep_deadline.is_none()
+                    && shutdown_at.is_none()
                     && last_activity.elapsed() >= Duration::from_secs(cfg.display.wrist_sleep_secs)
                 {
                     view = ScreenView::Clock(face);
@@ -362,6 +431,10 @@ async fn main() -> Result<()> {
                 if transient_banner.as_ref().is_some_and(|(_, dl)| now >= *dl) {
                     transient_banner = None;
                     dirty = true;
+                }
+                if shutdown_at.is_some_and(|dl| now >= dl) {
+                    let _ = fb.set_power(false);
+                    graceful_poweroff();
                 }
                 if !fb.is_on() {
                     continue;
@@ -386,6 +459,7 @@ async fn main() -> Result<()> {
                 let effective_banner = transient_banner
                     .as_ref()
                     .map(|(s, _)| s.as_str())
+                    .or_else(|| if batt_level >= BatteryLevel::Low { Some("LOW BATTERY") } else { None })
                     .or_else(|| if !power.wifi_up { Some("NO WI-FI") } else { None });
                 let pix = renderer.render(&view, &power, &last_reply, effective_banner);
                 fb.present(pix, rot);
