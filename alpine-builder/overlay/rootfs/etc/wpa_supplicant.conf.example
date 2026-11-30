@@ -1,8 +1,21 @@
 ctrl_interface=/var/run/wpa_supplicant
-update_config=0
+update_config=1
+# Set your 2-letter ISO country code (e.g. US, GB, DE, JP) so local 2.4 GHz channels work
+country=US
 
 network={
-    ssid="YOUR_WIFI_SSID"
-    psk="YOUR_WIFI_PASSWORD"
+    ssid="YOUR_HOME_WIFI_SSID"
+    psk="YOUR_HOME_WIFI_PASSWORD"
     key_mgmt=WPA-PSK
+    ieee80211w=0
+    priority=10
 }
+
+# Optional second network (office, phone hotspot on 2.4 GHz, etc.)
+# network={
+#     ssid="YOUR_SECONDARY_WIFI_SSID"
+#     psk="YOUR_SECONDARY_WIFI_PASSWORD"
+#     key_mgmt=WPA-PSK
+#     ieee80211w=0
+#     priority=5
+# }

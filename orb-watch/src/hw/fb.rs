@@ -84,6 +84,15 @@ impl Framebuffer {
             bail!("expected 32bpp framebuffer, got {}", var.bits_per_pixel);
         }
 
+        let line_px = (fix.line_length / 4) as usize;
+        let required = HEIGHT * line_px * 4;
+        if line_px < WIDTH || required > fix.smem_len as usize {
+            bail!(
+                "framebuffer geometry mismatch: line_px={line_px}, smem_len={}",
+                fix.smem_len
+            );
+        }
+
         let mmap = unsafe {
             memmap2::MmapOptions::new()
                 .len(fix.smem_len as usize)
@@ -95,7 +104,7 @@ impl Framebuffer {
             file,
             mmap,
             var,
-            line_px: (fix.line_length / 4) as usize,
+            line_px,
             screen_on: false,
         };
         fb.set_power(true)?;
@@ -110,6 +119,10 @@ impl Framebuffer {
         if self.screen_on == on {
             return Ok(());
         }
+        if !on {
+            self.clear_black();
+            self.set_brightness(0);
+        }
         let mode = if on { FB_BLANK_UNBLANK } else { FB_BLANK_POWERDOWN };
         let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK as _, mode) };
         if rc < 0 {
@@ -117,6 +130,25 @@ impl Framebuffer {
         }
         self.screen_on = on;
         Ok(())
+    }
+
+    fn clear_black(&mut self) {
+        let dst_u32: &mut [u32] = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.mmap.as_mut_ptr() as *mut u32,
+                self.mmap.len() / 4,
+            )
+        };
+        for y in 0..HEIGHT {
+            let row_off = y * self.line_px;
+            for x in 0..WIDTH {
+                dst_u32[row_off + x] = 0xff00_0000;
+            }
+        }
+        self.var.yoffset = 0;
+        unsafe {
+            libc::ioctl(self.file.as_raw_fd(), FBIOPAN_DISPLAY as _, &self.var);
+        }
     }
 
     pub fn set_brightness(&self, level: u32) {

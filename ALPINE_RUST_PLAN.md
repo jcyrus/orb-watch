@@ -51,40 +51,41 @@ We keep the existing `p11` Linux 4.19 ARM64 kernel (`CONFIG_ARM64=y`, `CONFIG_CO
 
 **Enable Speaker (`hw:0,0`):**
 ```sh
-amixer -c 0 sset 'ABOX SPUS IN0' 'RDMA'
-amixer -c 0 sset 'ABOX SPUS OUT0' 'SIFS0'
-amixer -c 0 sset 'ABOX UAIF0 SPK' 'SIFS0'
-amixer -c 0 sset 'Codec Enable' 1
-amixer -c 0 sset 'SPK SPK On' 1
-amixer -c 0 sset 'DAC Soft Mute' 0
+amixer -c 0 cset "name='ABOX SPUS IN0'" 'RDMA'
+amixer -c 0 cset "name='ABOX SPUS OUT0'" 'SIFS0'
+amixer -c 0 cset "name='ABOX UAIF0 SPK'" 'SIFS0'
+amixer -c 0 cset "name='Codec Enable'" 1
+amixer -c 0 cset "name='SPK SPK On'" 1
+amixer -c 0 cset "name='DAC Gain'" 160,160
+amixer -c 0 cset "name='DAC Soft Mute'" 0
 ```
 **Disable Speaker (after playback — saves power & stops amp hiss):**
 ```sh
-amixer -c 0 sset 'SPK SPK On' 0
+amixer -c 0 cset "name='SPK SPK On'" 0
 ```
 
 **Enable Mic (`hw:0,9`):**
 ```sh
-amixer -c 0 sset 'ABOX UAIF0 width' 16
-amixer -c 0 sset 'ABOX UAIF0 channel' 2
-amixer -c 0 sset 'ABOX UAIF0 rate' 48000
-amixer -c 0 sset 'ABOX SPUM ASRC1' 'On'
-amixer -c 0 sset 'ABOX RECP PIFS0' 1
-amixer -c 0 sset 'ABOX SIFM0' 'WDMA'
-amixer -c 0 sset 'ABOX NSRC0' 'UAIF0'
-amixer -c 0 sset 'Codec Enable' 1
-amixer -c 0 sset 'DMIC Bias' 1
-amixer -c 0 sset 'DMIC1 Switch' 1
-amixer -c 0 sset 'DMIC1 DMIC1 On' 1
-amixer -c 0 sset 'ADC Digital Mute' 0
-amixer -c 0 sset 'ADC Left Gain' 234
-amixer -c 0 sset 'ADC Right Gain' 234
-amixer -c 0 sset 'DMIC1 Volume' '3'
+amixer -c 0 cset "name='ABOX UAIF0 width'" 16
+amixer -c 0 cset "name='ABOX UAIF0 channel'" 2
+amixer -c 0 cset "name='ABOX UAIF0 rate'" 48000
+amixer -c 0 cset "name='ABOX SPUM ASRC1'" 'On'
+amixer -c 0 cset "name='ABOX RECP PIFS0'" 1
+amixer -c 0 cset "name='ABOX SIFM0'" 'WDMA'
+amixer -c 0 cset "name='ABOX NSRC0'" 'UAIF0'
+amixer -c 0 cset "name='Codec Enable'" 1
+amixer -c 0 cset "name='DMIC Bias'" 1
+amixer -c 0 cset "name='DMIC1 Switch'" 1
+amixer -c 0 cset "name='DMIC1 DMIC1 On'" 1
+amixer -c 0 cset "name='ADC Digital Mute'" 0
+amixer -c 0 cset "name='ADC Left Gain'" 234
+amixer -c 0 cset "name='ADC Right Gain'" 234
+amixer -c 0 cset "name='DMIC1 Volume'" '3'
 ```
 **Disable Mic (immediately after PTT release):**
 ```sh
-amixer -c 0 sset 'DMIC1 DMIC1 On' 0
-amixer -c 0 sset 'DMIC1 Switch' 0
+amixer -c 0 cset "name='DMIC1 DMIC1 On'" 0
+amixer -c 0 cset "name='DMIC1 Switch'" 0
 ```
 
 ---
@@ -113,7 +114,7 @@ amixer -c 0 sset 'DMIC1 Switch' 0
   ```
   wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=<API_KEY>
   ```
-* **Model:** Configure in `/etc/orb-watch.toml` (e.g., `models/gemini-2.5-flash-native-audio-preview-12-2025` or latest Live model shown in AI Studio docs).
+* **Model:** Configure in `/etc/orb-watch.toml` (e.g., `models/gemini-3.8-live`, or `models/gemini-3.8-live-extended-thinking` when you want deeper reasoning).
 * **Audio Math (Exact Integer Ratios — Zero Heavy Resampler Needed!):**
   * **Watch Mic → Gemini:** `arecord` produces **48 kHz stereo S16_LE** (mono on left channel) → take left channel, 3-sample average decimation → **16 kHz mono S16_LE** (`audio/pcm;rate=16000`), base64-chunked in ~100 ms frames over WebSocket.
   * **Gemini → Watch Speaker:** Gemini streams **24 kHz mono S16_LE** base64 chunks + output transcription text → 2:1 linear interpolation + duplicate to L/R stereo → **48 kHz stereo S16_LE** piped straight into `aplay -D hw:0,0`.
@@ -314,7 +315,7 @@ From `alpine-minirootfs-3.21.x-aarch64.tar.gz` (or latest 3.2x):
   * Wrist auto-sleep (`FB_BLANK_POWERDOWN` after 10 s) + instant wake.
   * Dock auto-rotate (90°), dimmed ambient mode, subtle charging arc, and 1-minute ±6 px anti-burn-in shift.
   * Bezel cycles faces/brightness.
-- [ ] Deploy via 1-line script (`./deploy.sh <watch-ip>` = `cargo zigbuild` + `scp` + `ssh ... restart`).
+- [ ] Deploy via 1-line script (`./deploy.sh <watch-ip>` = `cargo zigbuild` / OrbStack `rust:alpine` + SSH stream + remote restart).
 
 ### Phase 4 — Push-to-Talk Audio & Gemini Live AI (`orb-watch` v0.2)
 - [ ] Implement `hw/audio.rs`:

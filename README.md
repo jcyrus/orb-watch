@@ -8,8 +8,8 @@ No Tizen. No Wear OS. No phone pairing required. Just a lean ~30 MB RAM Alpine L
 
 ## Highlights
 
-* **Pure Alpine Linux `aarch64`:** Boots directly from the custom Linux 4.19 ARM64 kernel into Alpine on `p18` (~1.4 GB ext4) with Wi-Fi + SSH (`dropbear`) for ~2-second `scp` deploys — no more reflashing during app dev.
-* **Lean Static Rust Stack (`aarch64-unknown-linux-musl`):** Pure-Rust rendering (`tiny-skia` + `fontdue` → `/dev/fb0`), `evdev` inputs, `tokio-tungstenite` + `rustls` WebSockets, and zero-FFI ALSA pipes (`arecord`/`aplay` + `amixer`) for frictionless cross-compilation from Linux, macOS, or Windows via `cargo-zigbuild`.
+* **Pure Alpine Linux `aarch64`:** Boots directly from the custom Linux 4.19 ARM64 kernel into Alpine on `p18` (~1.4 GB ext4) with Wi-Fi + SSH (`dropbear`) for fast SSH streaming deploys (`deploy.sh`) — no more reflashing during app dev.
+* **Lean Static Rust Stack (`aarch64-unknown-linux-musl`):** Pure-Rust rendering (`tiny-skia` + `fontdue` → `/dev/fb0`), `evdev` inputs, `tokio-tungstenite` + `rustls` WebSockets, and zero-FFI ALSA pipes (`arecord`/`aplay` + `amixer`) for frictionless cross-compilation from Linux, macOS, or Windows via `cargo-zigbuild` or OrbStack (`rust:alpine`).
 * **Hybrid Auto-Dock Mode:**
   * **Wrist:** Pure-black minimalist OLED clock that sleeps cleanly (`FB_BLANK_POWERDOWN`) and wakes on button, bezel, or touch.
   * **Dock:** Auto-detects the Samsung wireless charger, rotates 90° upright, dims with subtle OLED anti-burn-in pixel shift, and keeps the AI orb ready.
@@ -52,8 +52,9 @@ S-Boot (combination) ─▶ p11 Linux 4.19 ARM64 ─▶ p17 start.sh (wpcd, fact
 | Combination bootloader + Linux 4.19 kernel + `netodin.py` wireless flash verified | Done |
 | Architecture, hardware interfaces, ALSA routes & Rust stack documented | Done ([`ALPINE_RUST_PLAN.md`](ALPINE_RUST_PLAN.md)) |
 | Project scaffolded (`alpine-builder/` + `orb-watch/` Rust codebase) | Done |
-| Phase 0–2: Extract ~5 MB hardware blobs, build Alpine `user.img` + `rootfs.img`, flash once | Next |
-| Phase 3–4: Cross-compile `orb-watch` (`cargo-zigbuild`) & deploy over SSH (`deploy.sh`) | Ready |
+| Phase 0–2 (`alpine-builder` + one-time `netodin.py` flash + hardware bring-up) | **Done** |
+| Phase 3–4 (`orb-watch` Rust UI, `evdev` inputs, ALSA audio, `models/gemini-3.8-live` PTT voice) | **Done** |
+| Phase 5 (Wi-Fi power save, offline/timeout UX, log rotation) | **Done** |
 
 ---
 
@@ -69,10 +70,10 @@ orb-watch/
 │   ├── build-images.sh              # Builds user.img + rootfs.img -> r800-alpine-base.tar.md5
 │   └── overlay/
 │       ├── p17/start.sh             # Boot glue (wdownload recovery, wpcd, factory MAC, fb0 holder)
-│       └── rootfs/                  # /sbin/alpine-init, ALSA audio-ctl.sh, wdownload.c, *.example configs
+│       └── rootfs/                  # /sbin/alpine-init, ALSA audio-ctl.sh, wdownload.c, fbmsg.c, *.example configs
 ├── orb-watch/                       # Lean pure-Rust static binary (aarch64-unknown-linux-musl)
 │   ├── Cargo.toml
-│   ├── deploy.sh                    # Cross-compile + scp + remote restart over SSH
+│   ├── deploy.sh                    # Cross-compile (cargo-zigbuild or OrbStack) + SSH deploy & restart
 │   └── src/
 │       ├── main.rs                  # Hybrid dock/wrist event loop + PTT orchestrator
 │       ├── config.rs                # /etc/orb-watch.toml loader

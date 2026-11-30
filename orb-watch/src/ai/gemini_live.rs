@@ -9,7 +9,8 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const GEMINI_LIVE_WS: &str =
@@ -26,13 +27,14 @@ pub async fn run_ptt_turn(
         bail!("Set ai.api_key in /etc/orb-watch.toml");
     }
 
+    eprintln!("[ai] connecting model={}", cfg.model);
     let url = format!("{GEMINI_LIVE_WS}?key={}", cfg.api_key);
     let (ws, _) = connect_async(&url)
         .await
         .context("connecting to Gemini Live WebSocket")?;
     let (mut write, mut read) = ws.split();
 
-    // 1. Send session setup message
+    // 1. Send session setup message (manual PTT via activityStart/activityEnd)
     let setup = json!({
         "setup": {
             "model": cfg.model,
@@ -46,6 +48,11 @@ pub async fn run_ptt_turn(
                     }
                 }
             },
+            "realtimeInputConfig": {
+                "automaticActivityDetection": {
+                    "disabled": true
+                }
+            },
             "outputAudioTranscription": {},
             "systemInstruction": {
                 "parts": [{ "text": cfg.system_prompt }]
@@ -55,19 +62,50 @@ pub async fn run_ptt_turn(
     write.send(Message::Text(setup.to_string().into())).await?;
 
     // Wait for setupComplete
+    let mut setup_ok = false;
     while let Some(msg) = read.next().await {
         let msg = msg?;
+        if let Message::Close(frame) = msg {
+            let detail = frame
+                .map(|f| format!("WS closed ({}): {}", f.code, f.reason))
+                .unwrap_or_else(|| "WS closed before setupComplete".to_string());
+            bail!("{detail}");
+        }
         if let Some(v) = parse_json_msg(&msg) {
             if v.get("setupComplete").is_some() {
+                eprintln!("[ai] setupComplete");
+                setup_ok = true;
                 break;
             }
         }
     }
+    if !setup_ok {
+        bail!("Gemini Live WebSocket closed before setupComplete");
+    }
 
-    // 2. Spawn sender for incoming 16 kHz PCM chunks; send audioStreamEnd when PTT is released
+    // 2. Wait for first 16 kHz PCM chunk before sending activityStart (avoid 1007 on 0-byte quick taps)
     let b64 = base64::engine::general_purpose::STANDARD;
+    let (empty_tx, mut empty_rx) = oneshot::channel::<()>();
     let send_task = tokio::spawn(async move {
-        while let Some(chunk) = audio_in_rx.recv().await {
+        let Some(first) = audio_in_rx.recv().await else {
+            eprintln!("[ai] PTT ended (0 bytes sent, skipping activityStart)");
+            let _ = empty_tx.send(());
+            return 0usize;
+        };
+        drop(empty_tx);
+
+        let start_msg = json!({ "realtimeInput": { "activityStart": {} } });
+        if write.send(Message::Text(start_msg.to_string().into())).await.is_err() {
+            return 0usize;
+        }
+
+        let mut bytes_sent: usize = 0;
+        let mut pending = Some(first);
+        while let Some(chunk) = match pending.take() {
+            Some(c) => Some(c),
+            None => audio_in_rx.recv().await,
+        } {
+            bytes_sent += chunk.len();
             let payload = json!({
                 "realtimeInput": {
                     "audio": {
@@ -77,21 +115,71 @@ pub async fn run_ptt_turn(
                 }
             });
             if write.send(Message::Text(payload.to_string().into())).await.is_err() {
-                return;
+                return bytes_sent;
             }
         }
-        let end_msg = json!({ "realtimeInput": { "audioStreamEnd": true } });
+        let end_msg = json!({ "realtimeInput": { "activityEnd": {} } });
         let _ = write.send(Message::Text(end_msg.to_string().into())).await;
+        eprintln!("[ai] PTT ended ({bytes_sent} bytes sent)");
+        bytes_sent
     });
 
-    // 3. Stream model audio & transcript back until turnComplete
+    // 3. Stream model audio & transcript back until turnComplete (20 s frame timeout)
     let b64_dec = base64::engine::general_purpose::STANDARD;
-    while let Some(msg) = read.next().await {
-        let msg = msg?;
+    let mut completed = false;
+    let mut check_empty = true;
+    let mut rx_audio_bytes: usize = 0;
+    let mut logged_first_audio = false;
+
+    loop {
+        let msg = tokio::select! {
+            res = &mut empty_rx, if check_empty => {
+                match res {
+                    Ok(()) => {
+                        let _ = events_tx.send(AiEvent::TurnComplete).await;
+                        let _ = send_task.await;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        check_empty = false;
+                        continue;
+                    }
+                }
+            }
+            res = tokio::time::timeout(Duration::from_secs(20), read.next()) => {
+                match res {
+                    Ok(Some(m)) => m?,
+                    Ok(None) => break,
+                    Err(_) => bail!("Gemini Live response timed out after 20s"),
+                }
+            }
+        };
+
+        if let Message::Close(frame) = msg {
+            let detail = frame
+                .map(|f| format!("WS closed ({}): {}", f.code, f.reason))
+                .unwrap_or_else(|| "WS closed before turnComplete".to_string());
+            bail!("{detail}");
+        }
         let Some(v) = parse_json_msg(&msg) else {
             continue;
         };
         let Some(sc) = v.get("serverContent") else {
+            if let Some(obj) = v.as_object() {
+                let unexpected: Vec<&str> = obj
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| {
+                        !matches!(
+                            *k,
+                            "sessionResumptionUpdate" | "voiceActivity" | "usageMetadata"
+                        )
+                    })
+                    .collect();
+                if !unexpected.is_empty() {
+                    eprintln!("[ai] rx keys={unexpected:?}");
+                }
+            }
             continue;
         };
 
@@ -101,6 +189,7 @@ pub async fn run_ptt_turn(
             .and_then(|t| t.as_str())
         {
             if !text.is_empty() {
+                eprintln!("[ai] rx transcript={text:?}");
                 let _ = events_tx.send(AiEvent::TranscriptDelta(text.to_string())).await;
             }
         }
@@ -117,6 +206,11 @@ pub async fn run_ptt_turn(
                     .and_then(|d| d.as_str())
                 {
                     if let Ok(pcm) = b64_dec.decode(b64_audio) {
+                        rx_audio_bytes += pcm.len();
+                        if !logged_first_audio {
+                            eprintln!("[ai] rx audio={} bytes (first chunk)", pcm.len());
+                            logged_first_audio = true;
+                        }
                         let _ = events_tx.send(AiEvent::AudioOut24k(pcm)).await;
                     }
                 }
@@ -124,12 +218,21 @@ pub async fn run_ptt_turn(
         }
 
         if sc.get("turnComplete").and_then(|b| b.as_bool()) == Some(true) {
+            eprintln!("[ai] rx turnComplete (total_audio={rx_audio_bytes} bytes)");
             let _ = events_tx.send(AiEvent::TurnComplete).await;
+            completed = true;
             break;
         }
     }
 
-    let _ = send_task.await;
+    let bytes_sent = send_task.await.unwrap_or(0);
+    if !completed {
+        if bytes_sent == 0 {
+            let _ = events_tx.send(AiEvent::TurnComplete).await;
+            return Ok(());
+        }
+        bail!("Gemini Live stream ended before turnComplete");
+    }
     Ok(())
 }
 

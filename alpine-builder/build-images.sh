@@ -7,9 +7,9 @@
 set -eu
 
 ALPINE_BRANCH="v3.21"
-ALPINE_VERSION="3.21.3"
+ALPINE_VERSION="3.21.10"
 ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
-ROOTFS_SIZE_MB=320
+ROOTFS_SIZE_MB=192
 USER_SIZE_MB=48
 
 WIFI_CONF=""
@@ -47,7 +47,12 @@ done
 [ -n "$WIFI_CONF" ] && [ -f "$WIFI_CONF" ] || { echo "error: --wifi file missing"; usage; }
 [ -n "$SSH_PUBKEY" ] && [ -f "$SSH_PUBKEY" ] || { echo "error: --ssh-key file missing"; usage; }
 [ -x "$BLOBS_DIR/bin/busybox" ] || { echo "error: run extract-blobs.sh first ($BLOBS_DIR/bin/busybox missing)"; exit 1; }
+[ -d "$BLOBS_DIR/fw" ] && [ -n "$(ls -A "$BLOBS_DIR/fw" 2>/dev/null)" ] || {
+    echo "error: missing Wi-Fi firmware blobs in $BLOBS_DIR/fw"; exit 1
+}
 command -v mke2fs >/dev/null 2>&1 || { echo "error: mke2fs (e2fsprogs) required"; exit 1; }
+command -v e2fsck >/dev/null 2>&1 || { echo "error: e2fsck (e2fsprogs) required"; exit 1; }
+tar --version 2>/dev/null | grep -qi gnu || { echo "error: GNU tar required for --format=ustar"; exit 1; }
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 WORK="$(mktemp -d)"
@@ -65,15 +70,19 @@ curl -fL "${ALPINE_MIRROR}/${ALPINE_BRANCH}/releases/aarch64/${MINI}" -o "$WORK/
 tar -xzf "$WORK/$MINI" -C "$WORK/rootfs"
 
 echo "[3/6] Installing Alpine packages into rootfs..."
-# Works natively on aarch64 hosts/containers (e.g. Apple Silicon Docker --platform linux/arm64)
+# Works natively on aarch64 hosts/containers (e.g. Apple Silicon OrbStack --platform linux/arm64)
 # or on x86_64 Linux with qemu-aarch64-static / apk.static.
 if command -v apk >/dev/null 2>&1; then
+    [ -d /etc/apk/keys ] || { echo "error: /etc/apk/keys missing on build host"; exit 1; }
+    mkdir -p "$WORK/rootfs/etc/apk"
+    cp -a /etc/apk/keys "$WORK/rootfs/etc/apk/keys"
     cp /etc/resolv.conf "$WORK/rootfs/etc/resolv.conf" 2>/dev/null || true
     apk --root "$WORK/rootfs" --arch aarch64 --initdb \
         --repository "${ALPINE_MIRROR}/${ALPINE_BRANCH}/main" \
         --repository "${ALPINE_MIRROR}/${ALPINE_BRANCH}/community" \
-        --allow-untrusted add \
-        alpine-base wpa_supplicant iw iproute2 dropbear alsa-utils ca-certificates tzdata curl e2fsprogs-extra
+        add \
+        alpine-base wpa_supplicant iw iproute2 dropbear alsa-utils ca-certificates tzdata curl e2fsprogs-extra font-inter
+    printf 'nameserver 1.1.1.1\n' > "$WORK/rootfs/etc/resolv.conf"
 else
     echo "error: 'apk' not found on host. Run this script inside an Alpine linux/arm64 container (see alpine-builder/README.md)."
     exit 1
@@ -84,11 +93,10 @@ mkdir -p "$WORK/rootfs/sbin" \
          "$WORK/rootfs/usr/local/bin" \
          "$WORK/rootfs/etc/wpa_supplicant" \
          "$WORK/rootfs/etc/dropbear" \
+         "$WORK/rootfs/etc/orb-watch" \
          "$WORK/rootfs/root/.ssh" \
          "$WORK/rootfs/opt/r800dev" \
-         "$WORK/rootfs/vendor/data"
-
-ln -sfn /opt/r800dev "$WORK/rootfs/vendor/data/r800dev"
+         "$WORK/rootfs/vendor/data/r800dev/fw"
 
 install -m 755 "$SCRIPT_DIR/overlay/rootfs/sbin/alpine-init" "$WORK/rootfs/sbin/alpine-init"
 install -m 755 "$SCRIPT_DIR/overlay/rootfs/usr/local/bin/audio-ctl.sh" "$WORK/rootfs/usr/local/bin/audio-ctl.sh"
@@ -102,18 +110,50 @@ else
     install -m 644 "$SCRIPT_DIR/overlay/rootfs/etc/orb-watch.toml.example" "$WORK/rootfs/etc/orb-watch.toml"
 fi
 
+if [ -f "$WORK/rootfs/usr/share/fonts/inter/Inter-Regular.otf" ]; then
+    ln -sf /usr/share/fonts/inter/Inter-Regular.otf "$WORK/rootfs/etc/orb-watch/font.ttf"
+fi
+
 if [ -f "$WORK/rootfs/usr/share/zoneinfo/$TZ_NAME" ]; then
     ln -sf "/usr/share/zoneinfo/$TZ_NAME" "$WORK/rootfs/etc/localtime"
     echo "$TZ_NAME" > "$WORK/rootfs/etc/timezone"
+else
+    echo "error: timezone '$TZ_NAME' not found in /usr/share/zoneinfo"
+    exit 1
 fi
 
-# Compile tiny reboot-wdownload helper if a native aarch64 C compiler is available
-if [ "$(uname -m)" = "aarch64" ] && command -v gcc >/dev/null 2>&1; then
+# Unlock root password field for key-only Dropbear SSH if Alpine locked it with '!'
+if grep -q '^root:!' "$WORK/rootfs/etc/shadow"; then
+    sed -i 's/^root:![^:]*/root:*/' "$WORK/rootfs/etc/shadow"
+fi
+
+# Compile static reboot-wdownload & fbmsg helpers (required on aarch64 build hosts)
+if [ "$(uname -m)" = "aarch64" ]; then
+    command -v gcc >/dev/null 2>&1 || { echo "error: gcc required on aarch64 to compile helpers"; exit 1; }
     gcc -Os -static "$SCRIPT_DIR/overlay/rootfs/usr/local/bin/wdownload.c" \
         -o "$WORK/rootfs/usr/local/bin/reboot-wdownload"
     chmod 755 "$WORK/rootfs/usr/local/bin/reboot-wdownload"
+    gcc -Os -static "$SCRIPT_DIR/overlay/rootfs/usr/local/bin/fbmsg.c" \
+        -o "$WORK/rootfs/usr/local/bin/fbmsg"
+    chmod 755 "$WORK/rootfs/usr/local/bin/fbmsg"
 else
-    echo "note: skipping reboot-wdownload compile (run on aarch64 container or compile later)"
+    echo "note: skipping reboot-wdownload/fbmsg compile (run on aarch64 container or compile later)"
+fi
+
+# Pre-pack invariant assertions
+[ -x "$WORK/rootfs/usr/share/udhcpc/default.script" ] || {
+    echo "error: /usr/share/udhcpc/default.script missing or not executable"; exit 1
+}
+! grep -q '^root:!' "$WORK/rootfs/etc/shadow" || {
+    echo "error: root account is locked in /etc/shadow (Dropbear will reject pubkey auth)"; exit 1
+}
+if [ "$(uname -m)" = "aarch64" ]; then
+    [ -x "$WORK/rootfs/usr/local/bin/reboot-wdownload" ] || {
+        echo "error: reboot-wdownload missing"; exit 1
+    }
+    [ -x "$WORK/rootfs/usr/local/bin/fbmsg" ] || {
+        echo "error: fbmsg missing"; exit 1
+    }
 fi
 
 echo "[5/6] Building ext4 partition images (user.img + rootfs.img)..."
@@ -121,12 +161,12 @@ rm -f "$WORK/user.img" "$WORK/rootfs.img"
 truncate -s "${USER_SIZE_MB}M" "$WORK/user.img"
 mke2fs -q -t ext4 -b 4096 -L r800boot -O ^metadata_csum,^64bit,^orphan_file \
     -d "$WORK/p17" "$WORK/user.img"
-e2fsck -fy "$WORK/user.img" >/dev/null 2>&1 || true
+e2fsck -fn "$WORK/user.img" >/dev/null
 
 truncate -s "${ROOTFS_SIZE_MB}M" "$WORK/rootfs.img"
 mke2fs -q -t ext4 -b 4096 -L r800alpine -O ^metadata_csum,^64bit,^orphan_file \
     -d "$WORK/rootfs" "$WORK/rootfs.img"
-e2fsck -fy "$WORK/rootfs.img" >/dev/null 2>&1 || true
+e2fsck -fn "$WORK/rootfs.img" >/dev/null
 
 echo "[6/6] Packing Odin ustar archive + MD5 trailer..."
 TAR_NAME="r800-alpine-base.tar"
@@ -136,6 +176,14 @@ cp "$WORK/$TAR_NAME" "$PKG"
 MD5="$(md5sum "$WORK/$TAR_NAME" | cut -d' ' -f1)"
 printf '%s  %s\n' "$MD5" "$TAR_NAME" >> "$PKG"
 
+MEMBERS="$(tar -tf "$PKG")"
+EXPECTED="$(printf 'user.img\nrootfs.img')"
+[ "$MEMBERS" = "$EXPECTED" ] || {
+    echo "error: unexpected archive members in $PKG:"
+    echo "$MEMBERS"
+    exit 1
+}
+
 echo "Built: $PKG ($(du -h "$PKG" | cut -f1), md5=$MD5)"
 echo "Members:"
-tar -tf "$PKG"
+echo "$MEMBERS"

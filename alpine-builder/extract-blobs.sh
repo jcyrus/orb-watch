@@ -19,7 +19,8 @@ echo "[1/3] Extracting user.img from $TAR_MD5..."
 tar -xf "$TAR_MD5" -C "$WORK" user.img
 
 echo "[2/3] Dumping r800dev hardware blobs via debugfs..."
-mkdir -p "$OUT_DIR/bin" "$OUT_DIR/charger" "$OUT_DIR/fw"
+rm -rf "$OUT_DIR/fw" "$OUT_DIR/charger"
+mkdir -p "$OUT_DIR/bin"
 
 debugfs -R "rdump /r800dev/fw $OUT_DIR" "$WORK/user.img" >/dev/null
 debugfs -R "rdump /r800dev/charger $OUT_DIR" "$WORK/user.img" >/dev/null
@@ -32,7 +33,16 @@ chmod 755 "$OUT_DIR/bin/busybox"
 [ -f "$OUT_DIR/charger/r800wdui" ] && chmod 755 "$OUT_DIR/charger/r800wdui"
 
 echo "[3/3] Verifying extracted blobs..."
+[ -d "$OUT_DIR/fw" ] && [ ! -d "$OUT_DIR/fw/fw" ] && [ -n "$(ls -A "$OUT_DIR/fw" 2>/dev/null)" ] || {
+    echo "error: missing or nested Wi-Fi firmware blobs in $OUT_DIR/fw"
+    exit 1
+}
+[ ! -d "$OUT_DIR/charger/charger" ] || {
+    echo "error: nested charger directory in $OUT_DIR/charger/charger"
+    exit 1
+}
 for req in "$OUT_DIR/bin/busybox" "$OUT_DIR/charger/wpcd"; do
     [ -s "$req" ] || { echo "error: missing expected blob $req"; exit 1; }
 done
+ls -la "$OUT_DIR/fw" "$OUT_DIR/charger" "$OUT_DIR/bin"
 echo "Done! Blobs written to $OUT_DIR/ ($(du -sh "$OUT_DIR" | cut -f1))"

@@ -49,6 +49,20 @@ pub fn vibrate_ms(ms: u32) {
     let _ = fs::write(VIBRATOR, ms.to_string());
 }
 
+/// Toggle `bcmdhd` Wi-Fi power save via `iw dev wlan0 set power_save on|off`.
+pub async fn set_wifi_power_save(enable: bool) {
+    let mode = if enable { "on" } else { "off" };
+    match tokio::process::Command::new("iw")
+        .args(["dev", "wlan0", "set", "power_save", mode])
+        .status()
+        .await
+    {
+        Ok(status) if status.success() => eprintln!("[wifi] power_save={mode}"),
+        Ok(status) => eprintln!("[wifi] iw set power_save {mode} exited with {status}"),
+        Err(e) => eprintln!("[wifi] iw set power_save {mode} failed: {e}"),
+    }
+}
+
 fn read_int(path: &str) -> i32 {
     fs::read_to_string(path)
         .ok()

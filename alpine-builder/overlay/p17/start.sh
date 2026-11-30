@@ -55,6 +55,7 @@ if [ -x "$CHG/wpcd" ]; then
 fi
 
 # Load factory Wi-Fi MAC from CSA (p1, mounted RO)
+WMAC=""
 $B mkdir -p /csa && $B mount -t ext4 -o ro /dev/mmcblk0p1 /csa 2>/dev/null &&
     WMAC=$($B head -c 17 /csa/.mac.info 2>/dev/null | $B tr 'A-F' 'a-f') &&
     $B umount /csa 2>/dev/null
@@ -64,7 +65,7 @@ if echo "$WMAC" | $B grep -qE '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' && [ "$WMAC" != 0
 fi
 
 # Keep /dev/fb0 open across switch_root: closing last fd powers down DSI irreversibly
-( exec 9<>/dev/fb0; while :; do $B sleep 3600; done ) &
+$B setsid $B sh -c 'exec 9<>/dev/fb0; while :; do /data/r800dev/bin/busybox sleep 3600; done' >/dev/null 2>&1 </dev/null &
 log "fb0 holder pid=$!"
 
 # Pet watchdog during handover (alpine-init takes over or turns it off once SSH+Wi-Fi are up)
@@ -73,8 +74,9 @@ echo pet > /proc/r800_deadman
 # ---- 4. Switch root into Alpine Linux (p18) ----
 $B mkdir -p /newroot
 if $B mount -t ext4 -o rw,noatime /dev/mmcblk0p18 /newroot && [ -x /newroot/sbin/alpine-init ]; then
-    $B mkdir -p /newroot/opt/r800dev /newroot/dev /newroot/proc /newroot/sys
+    $B mkdir -p /newroot/opt/r800dev /newroot/vendor/data/r800dev/fw /newroot/dev /newroot/proc /newroot/sys
     $B mount --bind /data/r800dev /newroot/opt/r800dev
+    $B mount --bind /data/r800dev/fw /newroot/vendor/data/r800dev/fw
     $B umount /dev/pts 2>/dev/null || true
     $B umount /sys 2>/dev/null || true
     $B umount /proc 2>/dev/null || true

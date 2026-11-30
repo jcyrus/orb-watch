@@ -78,7 +78,7 @@ impl Default for AiConfig {
         Self {
             provider: "gemini_live".to_string(),
             api_key: String::new(),
-            model: "models/gemini-2.5-flash-native-audio-preview-12-2025".to_string(),
+            model: "models/gemini-3.8-live".to_string(),
             voice: "Aoede".to_string(),
             system_prompt: "You are orb-watch, a concise wrist and desk voice assistant. Answer clearly in 1-2 short spoken sentences.".to_string(),
         }

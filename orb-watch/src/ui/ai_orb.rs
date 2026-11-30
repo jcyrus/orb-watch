@@ -69,10 +69,12 @@ pub fn draw(
         }
         AiPhase::Error => {
             draw_arc(pixmap, 180.0, 180.0, 145.0, 0.0, 0.999, 8.0, Color::from_rgba8(235, 80, 70, 230));
-            draw_text_centered(pixmap, font, "AI ERROR", 180.0, 168.0, 26.0, (255, 190, 185));
+            draw_text_centered(pixmap, font, "AI ERROR", 180.0, 148.0, 26.0, (255, 190, 185));
             if !transcript.is_empty() {
-                let short: String = transcript.chars().take(22).collect();
-                draw_text_centered(pixmap, font, &short, 180.0, 206.0, 18.0, (220, 160, 160));
+                for (idx, line) in wrap_lines(transcript, 20).into_iter().take(3).enumerate() {
+                    let y = 192.0 + (idx as f32) * 24.0;
+                    draw_text_centered(pixmap, font, &line, 180.0, y, 18.0, (235, 175, 175));
+                }
             }
         }
     }
@@ -87,13 +89,12 @@ pub fn draw_transcript(pixmap: &mut Pixmap, font: Option<&Font>, text: &str, scr
     }
 }
 
-fn draw_wrapped_lines(pixmap: &mut Pixmap, font: Option<&Font>, text: &str, scroll: i32, px: f32) {
+fn wrap_lines(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
-    const MAX_CHARS: usize = 20;
 
     for word in text.split_whitespace() {
-        if !cur.is_empty() && cur.len() + 1 + word.len() > MAX_CHARS {
+        if !cur.is_empty() && cur.len() + 1 + word.len() > max_chars {
             lines.push(std::mem::take(&mut cur));
         }
         if !cur.is_empty() {
@@ -104,7 +105,11 @@ fn draw_wrapped_lines(pixmap: &mut Pixmap, font: Option<&Font>, text: &str, scro
     if !cur.is_empty() {
         lines.push(cur);
     }
+    lines
+}
 
+fn draw_wrapped_lines(pixmap: &mut Pixmap, font: Option<&Font>, text: &str, scroll: i32, px: f32) {
+    let lines = wrap_lines(text, 20);
     let start = scroll.clamp(0, lines.len().saturating_sub(1) as i32) as usize;
     let visible = lines.iter().skip(start).take(6);
     for (idx, line) in visible.enumerate() {

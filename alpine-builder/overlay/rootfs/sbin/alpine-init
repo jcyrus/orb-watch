@@ -6,17 +6,36 @@ export TERM=xterm-256color
 
 log() { echo "<0>orb-init: $*" > /dev/kmsg; }
 
-mkdir -p /proc /sys /dev/pts /run /tmp /var/run/wpa_supplicant
+trap 'log "poweroff requested"; sync; poweroff -f' USR1
+trap 'log "reboot requested"; sync; reboot -f' TERM INT USR2
+
+mkdir -p /proc /sys /dev/pts /run /tmp
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o mode=755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
+mkdir -p /run/wpa_supplicant /var/run/wpa_supplicant
 
 hostname orb-watch
 
-# Allow FB_BLANK_POWERDOWN to actually sleep the AMOLED panel while fb0 stays open
-echo 0 > /sys/module/decon/parameters/r800_keep_panel_on 2>/dev/null || true
+# Hold kernel wakelock and ensure Broadcom/ABOX firmware paths resolve
+echo orb-watch > /sys/power/wake_lock 2>/dev/null || true
+[ -f /vendor/data/r800dev/fw/bcmdhd_sta.bin ] || mount --bind /opt/r800dev/fw /vendor/data/r800dev/fw 2>/dev/null || true
+echo -n /opt/r800dev/fw > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+
+# Keep DECON/DSIM/panel on across fb0 close during boot (prevents flicker from fbmsg exit)
+echo 1 > /sys/module/decon/parameters/r800_keep_panel_on 2>/dev/null || true
+
+ui_msg() {
+    if [ ! -x /usr/local/bin/orb-watch ] && [ -x /usr/local/bin/fbmsg ]; then
+        /usr/local/bin/fbmsg "$@" 2>/dev/null || true
+    fi
+}
+
+FW_LINE="R:FW: MISSING"
+[ -f /vendor/data/r800dev/fw/bcmdhd_sta.bin ] && FW_LINE="G:FW: OK"
+ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "Y:WLAN0: WAITING..."
 
 # Safety watchdog feeder: pets for 180s while networking comes up; disabled once /run/boot-ok exists
 (
@@ -40,13 +59,30 @@ for i in $(seq 1 20); do
     sleep 1
 done
 
+IFUP_RC=99
+MAC="none"
+SCAN_N=0
 if [ -d /sys/class/net/wlan0 ]; then
-    ip link set wlan0 up
+    ip link set wlan0 up >/tmp/ifup.log 2>&1
+    IFUP_RC=$?
+    MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || echo none)
+    SCAN_N=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS ' || true)
     if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
-        wpa_supplicant -B -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
-            >/tmp/wpa.log 2>&1 || log "wpa_supplicant failed"
-        udhcpc -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1 &
+        wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
+            >/tmp/wpa.log 2>&1 &
+        (
+            for i in $(seq 1 20); do
+                [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && break
+                sleep 1
+            done
+            exec udhcpc -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1
+        ) &
+        ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "IFUP RC=$IFUP_RC" "MAC $MAC" "SCAN: $SCAN_N APS" "Y:WPA: CONNECTING..."
+    else
+        ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WPA CONF"
     fi
+else
+    ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WLAN0 DEVICE"
 fi
 
 # ---- SSH (Dropbear, key-only auth) ----
@@ -56,15 +92,28 @@ log "dropbear SSH started on :22"
 
 # Wait briefly for IP, then sync NTP time (required for TLS & minimalist clock) and disarm deadman
 (
-    for i in $(seq 1 30); do
+    for i in $(seq 1 40); do
         if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
-            IP=$(ip -4 addr show wlan0 | awk '/inet /{print $2; exit}')
-            log "wlan0 ready: $IP"
-            ntpd -n -q -p pool.ntp.org >/tmp/ntp.log 2>&1 || true
+            IP_CIDR=$(ip -4 addr show wlan0 | awk '/inet /{print $2; exit}')
+            IP=${IP_CIDR%%/*}
+            log "wlan0 ready: $IP_CIDR"
+            for attempt in 1 2 3; do
+                if ntpd -n -q -p pool.ntp.org >>/tmp/ntp.log 2>&1; then
+                    break
+                fi
+                sleep 2
+            done
+            ntpd -p pool.ntp.org >>/tmp/ntp.log 2>&1 &
             touch /run/boot-ok
             echo off > /proc/r800_deadman 2>/dev/null || true
             log "boot-ok, watchdog disarmed"
+            ui_msg "G:ORB-WATCH ALPINE" "G:IP $IP" "G:SSH :22 READY" "C:MAC $MAC" "C:TIME $(date +%H:%M)"
             exit 0
+        fi
+        if [ $((i % 3)) -eq 0 ]; then
+            WPA_ST=$(wpa_cli -i wlan0 status 2>/dev/null | awk -F= '/^wpa_state=/{print $2}')
+            [ -n "$WPA_ST" ] || WPA_ST="STARTING"
+            ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "IFUP=$IFUP_RC SCAN=$SCAN_N" "MAC $MAC" "Y:WPA=$WPA_ST" "WAIT ${i}S/40S"
         fi
         sleep 1
     done
@@ -72,22 +121,32 @@ log "dropbear SSH started on :22"
     touch /run/boot-ok
     echo off > /proc/r800_deadman 2>/dev/null || true
     log "offline boot-ok, watchdog disarmed"
+    WPA_ST=$(wpa_cli -i wlan0 status 2>/dev/null | awk -F= '/^wpa_state=/{print $2}')
+    [ -n "$WPA_ST" ] || WPA_ST="DOWN"
+    WPA_ERR=$(grep -Ei 'CTRL-EVENT|Failed|reason=|Could not|Invalid|No such' /tmp/wpa.log 2>/dev/null | grep -viE 'ssid|psk|SUBNET' | tail -n 1 | cut -c 1-22)
+    [ -n "$WPA_ERR" ] || WPA_ERR=$(grep -viE 'ssid|psk|SUBNET' /tmp/wpa.log /tmp/ifup.log /tmp/dhcp.log 2>/dev/null | grep -v '^$' | tail -n 1 | cut -c 1-22)
+    DHD_ERR=$(dmesg 2>/dev/null | grep -Ei 'bcmdhd|dhd_|dongle|fw_path' | grep -Ei 'fail|err|timeout|not found' | tail -n 1 | cut -c 1-22)
+    ui_msg "R:WIFI TIMEOUT" "$FW_LINE" "IFUP=$IFUP_RC SCAN=$SCAN_N" "Y:MAC $MAC" "Y:WPA=$WPA_ST" "R:${WPA_ERR:-NO WPA ERR}" "R:${DHD_ERR:-NO DHD ERR}"
 ) &
 
-# ---- orb-watch Rust daemon (respawn loop) ----
-if [ -x /usr/local/bin/orb-watch ]; then
-    (
-        while :; do
+# ---- orb-watch Rust daemon (unconditional supervisor loop) ----
+(
+    while :; do
+        if [ -x /usr/local/bin/orb-watch ]; then
+            if [ -f /tmp/orb-watch.log ] && [ "$(wc -c < /tmp/orb-watch.log 2>/dev/null || echo 0)" -gt 262144 ]; then
+                tail -c 65536 /tmp/orb-watch.log > /tmp/orb-watch.log.tmp && mv /tmp/orb-watch.log.tmp /tmp/orb-watch.log
+            fi
             /usr/local/bin/orb-watch >>/tmp/orb-watch.log 2>&1
             log "orb-watch exited rc=$?, restarting in 2s"
             sleep 2
-        done
-    ) &
-else
-    log "orb-watch binary not yet installed at /usr/local/bin/orb-watch (SSH ready)"
-fi
+        else
+            sleep 3
+        fi
+    done
+) &
 
 # Reap zombies forever
 while :; do
-    sleep 60
+    wait || true
+    sleep 5
 done

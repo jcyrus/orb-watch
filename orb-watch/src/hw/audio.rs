@@ -20,7 +20,11 @@ pub struct MicChunk {
 }
 
 pub async fn audio_ctl(script: &str, action: &str) {
-    let _ = Command::new(script).arg(action).status().await;
+    match Command::new(script).arg(action).status().await {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("[audio] {script} {action} exited with {status}"),
+        Err(e) => eprintln!("[audio] {script} {action} failed: {e}"),
+    }
 }
 
 /// Spawns `arecord` on `hw:0,9` and streams ~100 ms chunks of 16 kHz mono S16_LE + RMS amplitude.
@@ -38,7 +42,7 @@ impl MicCapture {
                 "-q", "-D", "hw:0,9", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .context("spawning arecord on hw:0,9")?;
 
@@ -48,15 +52,27 @@ impl MicCapture {
         // 100 ms at 48 kHz stereo S16_LE = 4800 frames * 4 bytes = 19200 bytes -> 1600 samples @ 16 kHz
         tokio::spawn(async move {
             let mut buf = vec![0u8; 19_200];
+            let mut carry: Vec<u8> = Vec::with_capacity(20_000);
+            let mut peak_rms = 0.0f32;
+            let mut chunks: usize = 0;
             while let Ok(n) = stdout.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }
-                let (pcm_16k_mono, rms) = downsample_48k_stereo_to_16k_mono(&buf[..n]);
+                carry.extend_from_slice(&buf[..n]);
+                let usable = (carry.len() / 12) * 12;
+                if usable == 0 {
+                    continue;
+                }
+                let (pcm_16k_mono, rms) = downsample_48k_stereo_to_16k_mono(&carry[..usable]);
+                carry.drain(..usable);
+                peak_rms = peak_rms.max(rms);
+                chunks += 1;
                 if tx.send(MicChunk { pcm_16k_mono, rms }).await.is_err() {
                     break;
                 }
             }
+            eprintln!("[audio] mic EOF: chunks={chunks} peak_rms={peak_rms:.4}");
         });
 
         Ok((
@@ -81,6 +97,7 @@ pub struct SpeakerPlayer {
     stdin: tokio::process::ChildStdin,
     audio_ctl_path: String,
     prev_sample: i16,
+    odd_byte: Option<u8>,
 }
 
 impl SpeakerPlayer {
@@ -92,7 +109,7 @@ impl SpeakerPlayer {
                 "-q", "-D", "hw:0,0", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw",
             ])
             .stdin(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .context("spawning aplay on hw:0,0")?;
 
@@ -102,17 +119,41 @@ impl SpeakerPlayer {
             stdin,
             audio_ctl_path: audio_ctl_path.to_string(),
             prev_sample: 0,
+            odd_byte: None,
         })
     }
 
     pub async fn write_24k_mono(&mut self, pcm_24k_mono: &[u8], volume: f32) -> Result<()> {
-        let out = upsample_24k_mono_to_48k_stereo(pcm_24k_mono, volume, &mut self.prev_sample);
+        let mut combined;
+        let slice = if let Some(b) = self.odd_byte.take() {
+            combined = Vec::with_capacity(pcm_24k_mono.len() + 1);
+            combined.push(b);
+            combined.extend_from_slice(pcm_24k_mono);
+            combined.as_slice()
+        } else {
+            pcm_24k_mono
+        };
+        let usable = slice.len() & !1;
+        if slice.len() > usable {
+            self.odd_byte = Some(slice[usable]);
+        }
+        if usable == 0 {
+            return Ok(());
+        }
+        let out = upsample_24k_mono_to_48k_stereo(&slice[..usable], volume, &mut self.prev_sample);
         self.stdin.write_all(&out).await?;
         Ok(())
     }
 
     pub async fn finish(mut self) {
         drop(self.stdin);
+        let _ = self.child.wait().await;
+        audio_ctl(&self.audio_ctl_path, "spk-off").await;
+    }
+
+    pub async fn abort(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         audio_ctl(&self.audio_ctl_path, "spk-off").await;
     }

@@ -24,7 +24,7 @@ pub fn draw(
     let cx = 180.0 + dx;
     let cy = 180.0 + dy;
 
-    // Subtle outer battery / charging arc
+    // Subtle outer battery / charging arc (also shifted gently in dock mode to avoid burn-in)
     let bat_frac = (power.battery_pct as f32) / 100.0;
     let ring_col = if power.docked {
         Color::from_rgba8(76, 217, 100, 220)
@@ -33,7 +33,7 @@ pub fn draw(
     } else {
         Color::from_rgba8(90, 120, 160, 160)
     };
-    draw_arc(pixmap, 180.0, 180.0, 171.0, 0.0, bat_frac, 4.0, ring_col);
+    draw_arc(pixmap, 180.0 + dx * 0.5, 180.0 + dy * 0.5, 167.0, 0.0, bat_frac, 4.0, ring_col);
 
     // Tiny Wi-Fi status dot at 12 o'clock
     let wifi_col = if power.wifi_up {
@@ -41,7 +41,7 @@ pub fn draw(
     } else {
         Color::from_rgba8(90, 90, 90, 180)
     };
-    draw_dot(pixmap, 180.0, 24.0, 4.0, wifi_col);
+    draw_dot(pixmap, 180.0 + dx, 24.0 + dy, 4.0, wifi_col);
 
     match face {
         ClockFace::Digital => {
@@ -50,7 +50,9 @@ pub fn draw(
             draw_text_centered(pixmap, font, &time_str, cx, cy - 10.0, 84.0, (245, 245, 248));
             draw_text_centered(pixmap, font, &date_str, cx, cy + 56.0, 22.0, (150, 160, 175));
 
-            let meta = if power.docked {
+            let meta = if power.docked && power.charging_full {
+                "DOCK FULL".to_string()
+            } else if power.docked {
                 format!("DOCK {}%", power.battery_pct)
             } else {
                 format!("{}%", power.battery_pct)
