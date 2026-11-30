@@ -1,0 +1,40 @@
+#!/bin/sh
+# Keep the recovered SM-R800 runtime active only while the caller holds stdin open.
+set -eu
+t=/opt/orb-watch/tzlite
+s=/sys/class/sensors/ssp_sensor
+test -x "$t/usr/bin/lhd"
+mkdir /run/orb-sensor-session.lock || exit 1
+mounted=
+pid=
+cleanup(){
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        sleep 1
+        kill -KILL "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    fi
+    for d in $mounted; do umount "$t/$d" || :; done
+    rmdir /run/orb-sensor-session.lock
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+test -z "$(pidof lhd || :)"
+for d in dev proc sys opt/r800dev/fw; do
+    mkdir -p "$t/$d"
+    mount --bind "/$d" "$t/$d"
+    mounted="$d $mounted"
+done
+mkdir -p "$t/opt/gnss" "$t/opt/usr/data/GL" "$t/opt/usr/media/GL"
+chroot "$t" /usr/bin/lhd /etc/lhd/lhd.conf </dev/null >/dev/null 2>&1 &
+pid=$!
+for i in $(seq 1 15); do
+    kill -0 "$pid" 2>/dev/null || exit 1
+    if [ "$(cat "$s/mcu_ready")" = 1 ]; then
+        echo ready
+        cat >/dev/null
+        exit 0
+    fi
+    sleep 1
+done
+exit 1

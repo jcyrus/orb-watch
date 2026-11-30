@@ -1,0 +1,338 @@
+use crate::{
+    config::Config,
+    wifi::{self, Network},
+};
+use std::{
+    fs,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+const ITEMS: [&str; 6] = [
+    "Wi-Fi",
+    "Wrist brightness",
+    "Dock brightness",
+    "Volume",
+    "Countdown",
+    "Bubble level",
+];
+const PREF: &str = "/etc/orb-watch.preferences";
+pub fn load(c: &mut Config) {
+    if let Ok(raw) = fs::read_to_string(PREF) {
+        if let Ok([w, d, v]) = serde_json::from_str::<[u32; 3]>(&raw) {
+            c.display.wrist_brightness = w.clamp(5, 255);
+            c.display.dock_brightness = d.clamp(5, 255);
+            c.audio.speaker_volume = v.min(150) as f32 / 100.;
+        }
+    }
+}
+enum Page {
+    Home,
+    Edit,
+    Networks,
+    Password,
+    Busy,
+    Message,
+}
+pub struct Menu {
+    page: Page,
+    item: usize,
+    cursor: usize,
+    value: i32,
+    networks: Vec<Network>,
+    password: String,
+    chosen: Option<Network>,
+    pub cancel: Arc<AtomicBool>,
+    pub note: String,
+}
+pub enum Update {
+    List(anyhow::Result<Vec<Network>>),
+    Address,
+    Done(anyhow::Result<String>),
+}
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            page: Page::Home,
+            item: 0,
+            cursor: 0,
+            value: 0,
+            networks: vec![],
+            password: String::new(),
+            chosen: None,
+            cancel: Default::default(),
+            note: String::new(),
+        }
+    }
+}
+impl Menu {
+    pub fn shortcut(&mut self, item: usize, c: &Config) {
+        self.close();
+        self.item = item;
+        self.value = self.current(c);
+        self.page = Page::Edit;
+    }
+    pub fn close(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        *self = Self::default();
+    }
+    pub fn back(&mut self) -> bool {
+        if matches!(self.page, Page::Home) {
+            return true;
+        }
+        self.close();
+        false
+    }
+    fn current(&self, c: &Config) -> i32 {
+        match self.item {
+            1 => c.display.wrist_brightness as i32,
+            2 => c.display.dock_brightness as i32,
+            3 => (c.audio.speaker_volume * 100.).round() as i32,
+            _ => 5,
+        }
+    }
+    pub fn turn(&mut self, d: i32) -> Option<u32> {
+        let step = d.signum();
+        match self.page {
+            Page::Home => {
+                self.item = (self.item as i32 + step).rem_euclid(ITEMS.len() as i32) as usize
+            }
+            Page::Networks | Page::Password => {
+                let len = if matches!(self.page, Page::Password) {
+                    97
+                } else {
+                    self.networks.len() + 1
+                };
+                self.cursor = (self.cursor as i32 + step).rem_euclid(len as i32) as usize;
+            }
+            Page::Edit => {
+                let (min, max, inc) = match self.item {
+                    1 | 2 => (5, 255, 5),
+                    3 => (0, 150, 5),
+                    _ => (1, 180, 1),
+                };
+                self.value = (self.value + step * inc).clamp(min, max);
+                if matches!(self.item, 1 | 2) {
+                    return Some(self.value as u32);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    pub fn lines(&self, c: &Config, timer: Option<Instant>) -> [String; 3] {
+        let val = |v: i32| match self.item {
+            1 | 2 => format!("{}%", (v * 100 + 127) / 255),
+            3 if v == 0 => "Muted".into(),
+            3 => format!("{v}%"),
+            _ => format!("{v} min"),
+        };
+        match self.page {
+            Page::Home => [
+                "Settings".into(),
+                ITEMS[self.item].into(),
+                match self.item {
+                    0 => "Networks".into(),
+                    4 if timer.is_some() => format!(
+                        "{} min left",
+                        timer
+                            .unwrap()
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .div_ceil(60)
+                    ),
+                    5 => "Tilt to measure".into(),
+                    _ => val(self.current(c)),
+                },
+            ],
+            Page::Edit => [
+                ITEMS[self.item].into(),
+                val(self.value),
+                if self.item == 4 {
+                    "Tap to start"
+                } else {
+                    "Tap to save"
+                }
+                .into(),
+            ],
+            Page::Networks => match self.networks.get(self.cursor) {
+                Some(n) => [
+                    "Wi-Fi".into(),
+                    n.name.chars().take(18).collect(),
+                    n.security.into(),
+                ],
+                None => ["Wi-Fi".into(), "Find networks".into(), "Tap to scan".into()],
+            },
+            Page::Password => [
+                format!("Password / {}", self.password.len()),
+                match self.cursor {
+                    95 => "Delete".into(),
+                    96 => "Join".into(),
+                    0 => "Space".into(),
+                    v => ((32 + v as u8) as char).to_string(),
+                },
+                "Turn / tap to enter".into(),
+            ],
+            _ => [
+                "Settings".into(),
+                self.note.clone(),
+                "Bottom to return".into(),
+            ],
+        }
+    }
+    pub fn connecting(&self) -> bool {
+        matches!(self.page, Page::Busy)
+    }
+    pub fn starts_level(&self) -> bool {
+        matches!(self.page, Page::Home) && self.item == 5
+    }
+    pub fn tap(
+        &mut self,
+        c: &mut Config,
+        timer: &mut Option<Instant>,
+        tx: mpsc::UnboundedSender<Update>,
+    ) {
+        match self.page {
+            Page::Home if self.item != 0 => {
+                self.value = self.current(c);
+                self.page = Page::Edit;
+            }
+            Page::Edit => {
+                if self.item == 4 {
+                    *timer = Some(Instant::now() + Duration::from_secs(self.value as u64 * 60));
+                    self.page = Page::Home;
+                    return;
+                }
+                let mut next = c.clone();
+                match self.item {
+                    1 => next.display.wrist_brightness = self.value as u32,
+                    2 => next.display.dock_brightness = self.value as u32,
+                    _ => next.audio.speaker_volume = self.value as f32 / 100.,
+                }
+                let data = format!(
+                    "[{},{},{}]",
+                    next.display.wrist_brightness,
+                    next.display.dock_brightness,
+                    (next.audio.speaker_volume * 100.).round() as u32
+                );
+                let tmp = format!("{PREF}.tmp");
+                if fs::write(&tmp, data)
+                    .and_then(|_| fs::rename(tmp, PREF))
+                    .is_ok()
+                {
+                    *c = next;
+                    self.page = Page::Home
+                } else {
+                    self.note = "Save failed".into();
+                    self.page = Page::Message
+                }
+            }
+            Page::Home | Page::Networks
+                if matches!(self.page, Page::Home) || self.cursor == self.networks.len() =>
+            {
+                let scan = matches!(self.page, Page::Networks);
+                self.page = Page::Busy;
+                self.note = "Loading networks".into();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(Update::List(wifi::list(scan)));
+                });
+            }
+            Page::Networks => {
+                let n = self.networks[self.cursor].clone();
+                if n.security == "Unsupported" {
+                    return;
+                }
+                let password = n.security == "Password";
+                self.chosen = Some(n);
+                if password {
+                    self.cursor = 65;
+                    self.page = Page::Password
+                } else {
+                    self.join(tx)
+                }
+            }
+            Page::Password => match self.cursor {
+                95 => {
+                    self.password.pop();
+                }
+                96 => self.join(tx),
+                v if self.password.len() < 63 => self.password.push((32 + v as u8) as char),
+                _ => {}
+            },
+            Page::Message => self.close(),
+            _ => {}
+        }
+    }
+    fn join(&mut self, tx: mpsc::UnboundedSender<Update>) {
+        let Some(n) = self.chosen.take() else { return };
+        let pass = std::mem::take(&mut self.password);
+        let cancel = self.cancel.clone();
+        self.page = Page::Busy;
+        self.note = "Joining".into();
+        tokio::task::spawn_blocking(move || {
+            let r = wifi::join(n, pass, &cancel, &|| {
+                let _ = tx.send(Update::Address);
+            });
+            let _ = tx.send(Update::Done(r));
+        });
+    }
+    pub fn update(&mut self, u: Update) {
+        match u {
+            Update::List(Ok(n)) => {
+                self.networks = n;
+                self.cursor = 0;
+                self.page = Page::Networks
+            }
+            Update::Address => self.note = "Getting address".into(),
+            Update::Done(Ok(ip)) => {
+                self.note = ip;
+                self.page = Page::Message
+            }
+            Update::List(Err(_)) | Update::Done(Err(_)) => {
+                self.note = "Connection failed".into();
+                self.page = Page::Message
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edit_is_reversible_and_mute_is_reachable() {
+        let mut menu = Menu::default();
+        let mut cfg = Config::default();
+        let (tx, _) = mpsc::unbounded_channel();
+        let mut timer = None;
+        menu.turn(1);
+        menu.tap(&mut cfg, &mut timer, tx.clone());
+        assert!(menu.turn(1).is_some());
+        menu.back();
+        assert_eq!(cfg.display.wrist_brightness, 110);
+        for _ in 0..3 {
+            menu.turn(1);
+        }
+        menu.tap(&mut cfg, &mut timer, tx);
+        for _ in 0..40 {
+            menu.turn(-1);
+        }
+        assert_eq!(menu.lines(&cfg, timer)[1], "Muted");
+    }
+    #[test]
+    fn picker_does_not_display_password() {
+        let mut menu = Menu::default();
+        menu.page = Page::Password;
+        menu.cursor = 65;
+        let mut c = Config::default();
+        let (tx, _) = mpsc::unbounded_channel();
+        menu.tap(&mut c, &mut None, tx);
+        assert_eq!(menu.password, "a");
+        assert_eq!(menu.lines(&c, None)[0], "Password / 1");
+        menu.back();
+        assert!(menu.password.is_empty());
+    }
+}

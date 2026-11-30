@@ -28,6 +28,14 @@ No Tizen. No Wear OS. No phone pairing required. Just a lean ~30 MB RAM Alpine L
 
 ---
 
+### On-watch settings
+
+Drag down on the awake clock to reveal Quick settings. Release after a short pull to open it, or reverse the drag to cancel. Tap Brightness, Volume, Wi-Fi, or Full settings. Swipe up or press the bottom button to dismiss the panel. A tap on the awake clock also opens full Settings directly. Turn the bezel to browse or change a value, tap to select or save, and press the bottom button to go back. Wrist brightness, dock brightness and speaker volume persist across reboots.
+
+In **Wi-Fi**, select a saved network or **Find networks** to scan. For a new WPA2-Personal network, turn the bezel through printable characters and tap to enter each one. **Delete** and **Join** sit next to **Space** at the ends of the wheel. An IP address confirms the local connection. The updated Alpine init script starts the DHCP client with its PID file so the app can request a fresh lease when switching networks. Existing installations need both the binary and the updated init script active.
+
+**Countdown** takes a duration in minutes and vibrates when it expires, including with the display blanked. **Bubble level** starts the recovered Tizen sensor loader on demand, waits for the hub, then reads the accelerometer. Leaving the view releases the sensor session. The image builder includes the runtime when the extracted blobs contain `tzlite.tar.gz`.
+
 ## Architecture at a Glance
 
 ```text

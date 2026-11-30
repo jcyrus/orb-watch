@@ -67,6 +67,11 @@ if [ -d /sys/class/net/wlan0 ]; then
     IFUP_RC=$?
     MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || echo none)
     SCAN_N=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS ' || true)
+    mkdir -p /etc/wpa_supplicant
+    if [ ! -e /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+        (umask 077; printf "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n" > /etc/wpa_supplicant/wpa_supplicant.conf)
+    fi
+    chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
     if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
         wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
             >/tmp/wpa.log 2>&1 &
@@ -75,7 +80,7 @@ if [ -d /sys/class/net/wlan0 ]; then
                 [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && break
                 sleep 1
             done
-            exec udhcpc -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1
+            exec udhcpc -p /run/orb-dhcp.pid -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1
         ) &
         ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "IFUP RC=$IFUP_RC" "MAC $MAC" "SCAN: $SCAN_N APS" "Y:WPA: CONNECTING..."
     else

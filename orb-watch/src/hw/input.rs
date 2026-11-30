@@ -6,7 +6,9 @@
 //!   - `tizen_detent`       -> Magnetic rotating bezel (`REL_WHEEL`)
 //!   - `sec_touchscreen`    -> Capacitive touch wake / tap
 
-use evdev::{Device, InputEventKind, Key, RelativeAxisType};
+use evdev::{
+    AbsoluteAxisType as Axis, Device, InputEventKind, Key, RelativeAxisType, Synchronization,
+};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
 
@@ -18,6 +20,8 @@ pub enum InputEvent {
     BottomUp,
     Bezel(i32),
     TouchDown,
+    TouchMove { start: (i32, i32), end: (i32, i32) },
+    TouchRelease { start: (i32, i32), end: (i32, i32) },
 }
 
 pub fn spawn_input_watchers() -> mpsc::Receiver<InputEvent> {
@@ -36,20 +40,95 @@ pub fn spawn_input_watchers() -> mpsc::Receiver<InputEvent> {
         eprintln!("[input] watching {} ({})", path.display(), name);
 
         tokio::spawn(async move {
+            let axes = if name == "sec_touchscreen" {
+                dev.get_abs_state().ok()
+            } else {
+                None
+            };
+            let mut point = (180, 180);
+            let mut start = None;
+            let mut last_move = std::time::Instant::now();
+            let mut contact = false;
+            let mut slot = 0;
             let Ok(mut stream) = dev.into_event_stream() else {
                 eprintln!("[input] failed to create async stream for {name}");
                 return;
             };
             while let Ok(ev) = stream.next_event().await {
+                let scale = |axis: Axis, value: i32| {
+                    let Some(a) = axes.as_ref().map(|v| v[axis.0 as usize]) else {
+                        return value.clamp(0, 359);
+                    };
+                    ((value - a.minimum) * 359 / (a.maximum - a.minimum).max(1)).clamp(0, 359)
+                };
                 let mapped = match (name.as_str(), ev.kind(), ev.value()) {
-                    ("gpio_keys", InputEventKind::Key(Key::KEY_BACK), 1) => Some(InputEvent::TopDown),
+                    ("gpio_keys", InputEventKind::Key(Key::KEY_BACK), 1) => {
+                        Some(InputEvent::TopDown)
+                    }
                     ("gpio_keys", InputEventKind::Key(Key::KEY_BACK), 0) => Some(InputEvent::TopUp),
-                    ("s2mpw02-power-keys", InputEventKind::Key(Key::KEY_POWER), 1) => Some(InputEvent::BottomDown),
-                    ("s2mpw02-power-keys", InputEventKind::Key(Key::KEY_POWER), 0) => Some(InputEvent::BottomUp),
-                    ("tizen_detent", InputEventKind::RelAxis(RelativeAxisType::REL_WHEEL), v) if v != 0 => {
+                    ("s2mpw02-power-keys", InputEventKind::Key(Key::KEY_POWER), 1) => {
+                        Some(InputEvent::BottomDown)
+                    }
+                    ("s2mpw02-power-keys", InputEventKind::Key(Key::KEY_POWER), 0) => {
+                        Some(InputEvent::BottomUp)
+                    }
+                    ("tizen_detent", InputEventKind::RelAxis(RelativeAxisType::REL_WHEEL), v)
+                        if v != 0 =>
+                    {
                         Some(InputEvent::Bezel(v))
                     }
-                    ("sec_touchscreen", InputEventKind::Key(Key::BTN_TOUCH), 1) => Some(InputEvent::TouchDown),
+                    ("sec_touchscreen", InputEventKind::AbsAxis(Axis::ABS_MT_SLOT), v) => {
+                        slot = v;
+                        None
+                    }
+                    (
+                        "sec_touchscreen",
+                        InputEventKind::AbsAxis(axis @ Axis::ABS_MT_POSITION_X),
+                        v,
+                    ) if slot == 0 => {
+                        point.0 = scale(axis, v);
+                        None
+                    }
+                    (
+                        "sec_touchscreen",
+                        InputEventKind::AbsAxis(axis @ Axis::ABS_MT_POSITION_Y),
+                        v,
+                    ) if slot == 0 => {
+                        point.1 = scale(axis, v);
+                        None
+                    }
+                    ("sec_touchscreen", InputEventKind::Key(Key::BTN_TOUCH), v) => {
+                        contact = v != 0;
+                        if contact {
+                            Some(InputEvent::TouchDown)
+                        } else {
+                            None
+                        }
+                    }
+                    (
+                        "sec_touchscreen",
+                        InputEventKind::Synchronization(Synchronization::SYN_REPORT),
+                        _,
+                    ) => {
+                        if contact {
+                            let origin = *start.get_or_insert(point);
+                            if origin != point
+                                && last_move.elapsed() >= std::time::Duration::from_millis(32)
+                            {
+                                last_move = std::time::Instant::now();
+                                Some(InputEvent::TouchMove {
+                                    start: origin,
+                                    end: point,
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            start
+                                .take()
+                                .map(|start| InputEvent::TouchRelease { start, end: point })
+                        }
+                    }
                     _ => None,
                 };
                 if let Some(msg) = mapped {

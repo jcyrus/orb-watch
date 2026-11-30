@@ -61,7 +61,9 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT_DIR" "$WORK/p17/r800dev" "$WORK/rootfs"
 
 echo "[1/6] Staging p17 (user.img) boot glue..."
-cp -a "$BLOBS_DIR/." "$WORK/p17/r800dev/"
+for blob in "$BLOBS_DIR"/*; do
+    [ "${blob##*/}" = tzlite.tar.gz ] || cp -a "$blob" "$WORK/p17/r800dev/"
+done
 install -m 755 "$SCRIPT_DIR/overlay/p17/start.sh" "$WORK/p17/r800dev/start.sh"
 
 echo "[2/6] Downloading Alpine ${ALPINE_VERSION} aarch64 minirootfs..."
@@ -99,6 +101,11 @@ mkdir -p "$WORK/rootfs/sbin" \
          "$WORK/rootfs/vendor/data/r800dev/fw"
 
 install -m 755 "$SCRIPT_DIR/overlay/rootfs/sbin/alpine-init" "$WORK/rootfs/sbin/alpine-init"
+install -m 755 "$SCRIPT_DIR/overlay/rootfs/usr/local/bin/orb-sensor-session" "$WORK/rootfs/usr/local/bin/orb-sensor-session"
+if [ -f "$BLOBS_DIR/tzlite.tar.gz" ]; then
+    mkdir -p "$WORK/rootfs/opt/orb-watch"
+    tar xzf "$BLOBS_DIR/tzlite.tar.gz" -C "$WORK/rootfs/opt/orb-watch"
+fi
 install -m 755 "$SCRIPT_DIR/overlay/rootfs/usr/local/bin/audio-ctl.sh" "$WORK/rootfs/usr/local/bin/audio-ctl.sh"
 install -m 600 "$WIFI_CONF" "$WORK/rootfs/etc/wpa_supplicant/wpa_supplicant.conf"
 install -m 600 "$SSH_PUBKEY" "$WORK/rootfs/root/.ssh/authorized_keys"

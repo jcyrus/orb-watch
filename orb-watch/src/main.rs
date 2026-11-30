@@ -1,7 +1,10 @@
 mod ai;
 mod config;
 mod hw;
+mod level;
+mod settings;
 mod ui;
+mod wifi;
 
 use crate::ai::AiEvent;
 use crate::config::{Config, DEFAULT_CONFIG_PATH};
@@ -9,7 +12,8 @@ use crate::hw::audio::{MicCapture, SpeakerPlayer};
 use crate::hw::fb::Framebuffer;
 use crate::hw::input::{spawn_input_watchers, InputEvent};
 use crate::hw::power::{
-    battery_level, graceful_poweroff, read_power_state, set_wifi_power_save, vibrate_ms, BatteryLevel,
+    battery_level, graceful_poweroff, read_power_state, set_wifi_power_save, vibrate_ms,
+    BatteryLevel,
 };
 use crate::ui::{AiPhase, ClockFace, Renderer, ScreenView};
 use anyhow::Result;
@@ -19,7 +23,16 @@ use tokio::sync::mpsc;
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cfg = Config::load(DEFAULT_CONFIG_PATH)?;
+    let mut cfg = Config::load(DEFAULT_CONFIG_PATH)?;
+    settings::load(&mut cfg);
+    let (level_tx, mut level_rx) = mpsc::channel(1);
+    let mut wake_touch=false;
+    let mut shade_origin=0;
+    let mut settling:Option<ui::shade::Settle>=None;
+    let mut level_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
+    let mut menu = settings::Menu::default();
+    let mut timer: Option<Instant> = None;
+    let (mut updates, mut incoming) = mpsc::unbounded_channel();
     let mut fb = Framebuffer::open("/dev/fb0")?;
     let mut renderer = Renderer::new(&cfg.display.font_path);
     let mut input_rx = spawn_input_watchers();
@@ -34,6 +47,7 @@ async fn main() -> Result<()> {
     let mut volume = cfg.audio.speaker_volume;
     let mut dock_bright = false;
     let mut dirty = true;
+    let mut shown_minute=None;
     let mut last_clock_draw = Instant::now() - Duration::from_secs(2);
     let mut last_activity = Instant::now();
     let mut last_bottom_tap = Instant::now() - Duration::from_secs(10);
@@ -64,11 +78,53 @@ async fn main() -> Result<()> {
     });
     sync_wifi_power_save(&mut wifi_power_save, !power.docked);
 
-    let mut frame_interval = tokio::time::interval(Duration::from_millis(50)); // 20 fps when animating, 1 Hz idle clock
     let mut power_interval = tokio::time::interval(Duration::from_secs(2));
 
     loop {
+        if !matches!(view, ScreenView::Level(_)) {
+            if let Some(t) = level_task.take() {
+                t.abort();
+                let _ = t.await;
+            }
+            while level_rx.try_recv().is_ok() {}
+        }
+        let now = Instant::now();
+        if !matches!(view,ScreenView::Quick{..}){settling=None;}
+        let next_frame = if dirty && fb.is_on() {
+            Some(now)
+        } else if !fb.is_on() {
+            None
+        } else {
+            match view {
+                ScreenView::Quick{..} if settling.is_some()=>Some(last_clock_draw+Duration::from_millis(32)),
+                ScreenView::Clock(_) => {
+                    let millis=chrono::Utc::now().timestamp_millis();
+                    let wait=if shown_minute==Some(millis.div_euclid(60000)){60000-millis.rem_euclid(60000)}else{0};
+                    Some(now+Duration::from_millis(wait as u64))
+                }
+                ScreenView::Ai { phase, .. } if phase != AiPhase::Error => {
+                    Some(last_clock_draw + Duration::from_millis(50))
+                }
+                _ => None,
+            }
+        };
+        let deadline = [
+            next_frame,
+            error_until,
+            shutdown_at,
+            transient_banner.as_ref().map(|v| v.1),
+            timer,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         tokio::select! {
+            Some(point)=level_rx.recv(),if matches!(view,ScreenView::Level(_))=>{view=ScreenView::Level(Some(point));dirty=true;}
+            _=async{level_task.as_mut().unwrap().await},if level_task.is_some()=>{
+                level_task=None;view=ScreenView::Settings(["Bubble level".into(),"Sensor unavailable".into(),"Bottom to return".into()]);dirty=true;
+            }
+            Some(update)=incoming.recv()=>{if matches!(view,ScreenView::Settings(_)){menu.update(update);view=ScreenView::Settings(menu.lines(&cfg,timer));dirty=true;}}
+
             Some(ev) = input_rx.recv() => {
                 last_activity = Instant::now();
                 let was_off = !fb.is_on();
@@ -85,6 +141,61 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
+                // Classify touch only on release so a swipe cannot also activate a row.
+                let ev=match ev{
+                    InputEvent::TouchDown=>{shade_origin=if let ScreenView::Quick{reveal,..}=view{reveal}else{0};wake_touch=was_off;bottom_sleep_deadline=None;continue;}
+                    InputEvent::TouchMove{start,end}|InputEvent::TouchRelease{start,end}=>{
+                        let released=matches!(ev,InputEvent::TouchRelease{..});
+                        if wake_touch||was_off{if released{wake_touch=false;}continue}
+                        let logical=|(x,y)|match if power.docked{cfg.display.dock_rotation%4}else{0}{
+                            1=>(y,359-x),2=>(359-x,359-y),3=>(359-y,x),_=>(x,y)
+                        };
+                        let (x,y)=logical(start);let (ex,ey)=logical(end);
+                        let dx=(ex-x).abs();let dy=ey-y;
+                        let partial=matches!(view,ScreenView::Quick{reveal:1..=359,..});
+                        let vertical=dy.abs()>dx && ((shade_origin==0 && dy>8)||(shade_origin>0 && dy < -8));
+                        if matches!(view,ScreenView::Clock(_)|ScreenView::Quick{..}) && (vertical||partial){
+                            let reveal=(shade_origin+dy).clamp(0,360);
+                            view=ScreenView::Quick{reveal,face,brightness:if power.docked&&!dock_bright{cfg.display.dock_brightness}else{cfg.display.wrist_brightness},volume:(volume*100.).round() as u32};
+                            settling=if released{Some(ui::shade::Settle::new(reveal,if shade_origin==0{dy>=56}else{dy> -56}))}else{None};
+                            dirty=true;continue
+                        }
+                        if !released{continue}
+                        if dx>24 || dy.abs()>24{continue}
+                        if matches!(view,ScreenView::Quick{..}){
+                            menu.close();(updates,incoming)=mpsc::unbounded_channel();
+                            match ui::shade::shortcut(ex,ey){
+                                Some(1)=>menu.shortcut(if power.docked&&!dock_bright{2}else{1},&cfg),
+                                Some(3)=>menu.shortcut(3,&cfg),
+                                Some(0)=>menu.tap(&mut cfg,&mut timer,updates.clone()),
+                                Some(4)=>{},_=>continue
+                            }
+                            view=ScreenView::Settings(menu.lines(&cfg,timer));dirty=true;continue
+                        }
+                        InputEvent::TouchDown
+                    }
+                    InputEvent::BottomUp if matches!(view,ScreenView::Quick{..})=>{view=ScreenView::Clock(face);dirty=true;continue}
+                    e=>e
+                };
+                if matches!(view,ScreenView::Level(_)) && matches!(ev,InputEvent::BottomUp){view=ScreenView::Settings(menu.lines(&cfg,timer));dirty=true;continue;}
+                if matches!(view,ScreenView::Settings(_)) && matches!(ev,InputEvent::TouchDown) && menu.starts_level(){
+                    level_task=Some(tokio::spawn(level::run(level_tx.clone())));view=ScreenView::Level(None);dirty=true;continue;
+                }
+                if matches!(view,ScreenView::Settings(_)){
+                    let mut leave=false;
+                    match ev {
+                        InputEvent::Bezel(d)=>{if let Some(v)=menu.turn(d){fb.set_brightness(v);}}
+                        InputEvent::TouchDown=>{menu.tap(&mut cfg,&mut timer,updates.clone());volume=cfg.audio.speaker_volume;
+                            fb.set_brightness(if power.docked&&!dock_bright{cfg.display.dock_brightness}else{cfg.display.wrist_brightness});}
+                        InputEvent::BottomUp=>{leave=menu.back();(updates,incoming)=mpsc::unbounded_channel();
+                            fb.set_brightness(if power.docked&&!dock_bright{cfg.display.dock_brightness}else{cfg.display.wrist_brightness});}
+                        InputEvent::TopDown=>{menu.close();view=ScreenView::Clock(face);}
+                        _=>{}
+                    }
+                    if !matches!(ev,InputEvent::TopDown){
+                        view=if leave{ScreenView::Clock(face)}else{ScreenView::Settings(menu.lines(&cfg,timer))};dirty=true;continue;
+                    }
+                }
                 match ev {
                     InputEvent::TopDown => {
                         bottom_sleep_deadline = None;
@@ -232,11 +343,15 @@ async fn main() -> Result<()> {
                             ScreenView::Ai { .. } => {
                                 volume = (volume + if delta > 0 { 0.1 } else { -0.1 }).clamp(0.2, 1.5);
                             }
-                            ScreenView::Shutdown => {}
+                            ScreenView::Quick{..} | ScreenView::Level(_) | ScreenView::Settings(_) | ScreenView::Shutdown => {}
                         }
                         dirty = true;
                     }
-                    InputEvent::TouchDown | InputEvent::BottomDown => {
+                    InputEvent::TouchDown if !was_off && matches!(view,ScreenView::Clock(_))=>{
+                        menu.close();(updates,incoming)=mpsc::unbounded_channel();bottom_sleep_deadline=None;
+                        view=ScreenView::Settings(menu.lines(&cfg,timer));dirty=true;
+                    }
+                    InputEvent::TouchMove{..} | InputEvent::TouchRelease{..} | InputEvent::TouchDown | InputEvent::BottomDown => {
                         bottom_sleep_deadline = None;
                     }
                 }
@@ -338,7 +453,7 @@ async fn main() -> Result<()> {
             _ = power_interval.tick() => {
                 let prev_dock = power.docked;
                 let prev_wifi = power.wifi_up;
-                let prev_bat = power.battery_pct;
+                let prev_bat = (power.battery_pct,power.battery_known,power.charging_full);
                 power = read_power_state();
                 let ai_busy = ptt_mic.is_some() || ai_events_rx.is_some() || speaker.is_some();
                 sync_wifi_power_save(&mut wifi_power_save, !power.docked && !ai_busy);
@@ -378,7 +493,7 @@ async fn main() -> Result<()> {
                     vibrate_ms(120);
                     let _ = fb.set_power(true);
                     fb.set_brightness(cfg.display.wrist_brightness);
-                    view = ScreenView::Shutdown;
+                    menu.close();view = ScreenView::Shutdown;
                     shutdown_at = Some(Instant::now() + Duration::from_secs(3));
                     last_activity = Instant::now();
                     dirty = true;
@@ -401,7 +516,7 @@ async fn main() -> Result<()> {
                     });
                     last_activity = Instant::now();
                     dirty = true;
-                } else if power.wifi_up != prev_wifi || power.battery_pct != prev_bat {
+                } else if (power.wifi_up != prev_wifi && matches!(view,ScreenView::Quick{..})) || ((power.battery_pct,power.battery_known,power.charging_full)!=prev_bat && (!matches!(view,ScreenView::Clock(_)) || power.docked || batt_level>=BatteryLevel::Low || prev_bat.0<=10)) {
                     dirty = true;
                 }
 
@@ -412,15 +527,17 @@ async fn main() -> Result<()> {
                     && ai_events_rx.is_none()
                     && bottom_sleep_deadline.is_none()
                     && shutdown_at.is_none()
+                    && !(matches!(view,ScreenView::Settings(_)) && menu.connecting())
                     && last_activity.elapsed() >= Duration::from_secs(cfg.display.wrist_sleep_secs)
                 {
-                    view = ScreenView::Clock(face);
+                    menu.close();view = ScreenView::Clock(face);
                     let _ = fb.set_power(false);
                 }
             }
 
-            _ = frame_interval.tick() => {
+            _ = async {match deadline {Some(t)=>tokio::time::sleep_until(t.into()).await,None=>std::future::pending().await}} => {
                 let now = Instant::now();
+                if timer.is_some_and(|t|now>=t){timer=None;vibrate_ms(450);transient_banner=Some(("TIMER DONE".into(),now+Duration::from_secs(4)));if matches!(view,ScreenView::Settings(_)){view=ScreenView::Settings(menu.lines(&cfg,timer));}dirty=true;}
                 if error_until.is_some_and(|dl| now >= dl) {
                     error_until = None;
                     if matches!(view, ScreenView::Ai { phase: AiPhase::Error, .. }) {
@@ -439,15 +556,14 @@ async fn main() -> Result<()> {
                 if !fb.is_on() {
                     continue;
                 }
-                let animating = matches!(
-                    view,
-                    ScreenView::Ai {
-                        phase: AiPhase::Listening | AiPhase::Thinking | AiPhase::Speaking,
-                        ..
-                    }
-                );
-                if !animating && !dirty && last_clock_draw.elapsed() < Duration::from_secs(1) {
-                    continue;
+                if let (Some(animation),ScreenView::Quick{reveal,..})=(&settling,&mut view){
+                    let (height,done)=animation.sample(now);*reveal=height;dirty=true;
+                    if done{settling=None;if height==0{view=ScreenView::Clock(face);}}
+                }
+                if matches!(view,ScreenView::Clock(_)){
+                    let minute=chrono::Utc::now().timestamp().div_euclid(60);
+                    if !dirty && shown_minute==Some(minute){continue}
+                    shown_minute=Some(minute);
                 }
                 dirty = false;
                 last_clock_draw = Instant::now();
@@ -460,7 +576,7 @@ async fn main() -> Result<()> {
                     .as_ref()
                     .map(|(s, _)| s.as_str())
                     .or_else(|| if batt_level >= BatteryLevel::Low { Some("LOW BATTERY") } else { None })
-                    .or_else(|| if !power.wifi_up { Some("NO WI-FI") } else { None });
+                    ;
                 let pix = renderer.render(&view, &power, &last_reply, effective_banner);
                 fb.present(pix, rot);
             }

@@ -27,6 +27,12 @@ debugfs -R "rdump /r800dev/charger $OUT_DIR" "$WORK/user.img" >/dev/null
 debugfs -R "dump /r800dev/bin/busybox $OUT_DIR/bin/busybox" "$WORK/user.img" >/dev/null
 debugfs -R "dump /r800dev/splash.raw $OUT_DIR/splash.raw" "$WORK/user.img" >/dev/null 2>&1 || true
 
+# Keep the proprietary sensor runtime alongside the ignored firmware artifacts.
+debugfs -R "rdump /r800dev/tzlite $WORK" "$WORK/user.img" >/dev/null
+if [ -x "$WORK/tzlite/usr/bin/lhd" ]; then
+    tar czf "$OUT_DIR/tzlite.tar.gz" -C "$WORK" tzlite
+fi
+
 chmod 755 "$OUT_DIR/bin/busybox"
 [ -f "$OUT_DIR/charger/wpcd" ] && chmod 755 "$OUT_DIR/charger/wpcd"
 [ -f "$OUT_DIR/charger/r800charger" ] && chmod 755 "$OUT_DIR/charger/r800charger"

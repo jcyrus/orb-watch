@@ -1,5 +1,6 @@
 pub mod ai_orb;
 pub mod clock;
+pub mod shade;
 
 use crate::hw::fb::{HEIGHT, WIDTH};
 use crate::hw::power::PowerState;
@@ -32,6 +33,9 @@ pub enum AiPhase {
 #[derive(Debug, Clone)]
 pub enum ScreenView {
     Clock(ClockFace),
+    Settings([String;3]),
+    Quick { brightness:u32, volume:u32, reveal:i32, face:ClockFace },
+    Level(Option<(i32,i32)>),
     Ai { phase: AiPhase, rms: f32, tick: u32 },
     Transcript { scroll: i32 },
     /// Critical battery countdown before graceful poweroff.
@@ -77,6 +81,24 @@ impl Renderer {
             }
             ScreenView::Transcript { scroll } => {
                 ai_orb::draw_transcript(&mut self.pixmap, self.font.as_ref(), last_reply, *scroll);
+            }
+            ScreenView::Quick{brightness,volume,reveal,face}=>{
+                if *reveal<360 {clock::draw(&mut self.pixmap,self.font.as_ref(),*face,power,status_banner);}
+                shade::draw(&mut self.pixmap,self.font.as_ref(),*reveal,*brightness,*volume,power);
+            }
+            ScreenView::Level(position)=>{
+                draw_arc(&mut self.pixmap,180.,180.,92.,0.,0.999,2.,Color::from_rgba8(98,130,128,255));
+                draw_arc(&mut self.pixmap,180.,180.,14.,0.,0.999,2.,Color::WHITE);
+                if let Some((x,y))=position{
+                    let dx=*x as f32/4096.;let dy=*y as f32/4096.;let scale=85./dx.hypot(dy).max(1.);
+                    draw_arc(&mut self.pixmap,180.+dx*scale,180.+dy*scale,7.,0.,0.999,7.,Color::from_rgba8(146,220,197,255));
+                }
+                draw_text_centered(&mut self.pixmap,self.font.as_ref(),if position.is_some(){"Bubble level"}else{"Reading sensor"},180.,60.,18.,(180,204,202));
+            }
+            ScreenView::Settings(lines) => {
+                for (i,line) in lines.iter().enumerate() {
+                    draw_text_centered(&mut self.pixmap,self.font.as_ref(),line,180.,[104.,180.,244.][i],if i==1 { 28. } else { 19. }, if i==1 {(245,245,245)} else {(146,195,192)});
+                }
             }
             ScreenView::Shutdown => {
                 draw_arc(&mut self.pixmap, 180.0, 180.0, 150.0, 0.0, 0.999, 8.0, Color::from_rgba8(235, 80, 70, 230));
