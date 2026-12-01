@@ -16,10 +16,28 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 const GEMINI_LIVE_WS: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
+/// Optional per-turn overrides for `run_ptt_turn_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct TurnOptions {
+    pub system_prompt: Option<String>,
+    pub temperature: Option<f32>,
+}
+
 /// Runs one Push-to-Talk turn: streams 16 kHz mono PCM from `audio_in_rx` until closed,
 /// then streams back `AiEvent` audio/transcript chunks until `TurnComplete`.
 pub async fn run_ptt_turn(
     cfg: &AiConfig,
+    audio_in_rx: mpsc::Receiver<Vec<u8>>,
+    events_tx: mpsc::Sender<AiEvent>,
+) -> Result<()> {
+    run_ptt_turn_with_options(cfg, &TurnOptions::default(), audio_in_rx, events_tx).await
+}
+
+/// Same as `run_ptt_turn`, with per-turn system prompt / temperature overrides.
+/// Keeps `"responseModalities": ["AUDIO"]` because native-audio Live models reject `TEXT`.
+pub async fn run_ptt_turn_with_options(
+    cfg: &AiConfig,
+    opts: &TurnOptions,
     mut audio_in_rx: mpsc::Receiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
@@ -34,20 +52,29 @@ pub async fn run_ptt_turn(
         .context("connecting to Gemini Live WebSocket")?;
     let (mut write, mut read) = ws.split();
 
+    let system_prompt = opts
+        .system_prompt
+        .as_deref()
+        .unwrap_or(&cfg.system_prompt);
+    let mut generation_config = json!({
+        "responseModalities": ["AUDIO"],
+        "speechConfig": {
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": cfg.voice
+                }
+            }
+        }
+    });
+    if let Some(temp) = opts.temperature {
+        generation_config["temperature"] = json!(temp);
+    }
+
     // 1. Send session setup message (manual PTT via activityStart/activityEnd)
     let setup = json!({
         "setup": {
             "model": cfg.model,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {
-                    "voiceConfig": {
-                        "prebuiltVoiceConfig": {
-                            "voiceName": cfg.voice
-                        }
-                    }
-                }
-            },
+            "generationConfig": generation_config,
             "realtimeInputConfig": {
                 "automaticActivityDetection": {
                     "disabled": true
@@ -55,7 +82,7 @@ pub async fn run_ptt_turn(
             },
             "outputAudioTranscription": {},
             "systemInstruction": {
-                "parts": [{ "text": cfg.system_prompt }]
+                "parts": [{ "text": system_prompt }]
             }
         }
     });
@@ -164,6 +191,21 @@ pub async fn run_ptt_turn(
         let Some(v) = parse_json_msg(&msg) else {
             continue;
         };
+        if let Some(usage) = v.get("usageMetadata") {
+            let prompt = usage
+                .get("promptTokenCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let resp = usage
+                .get("responseTokenCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0);
+            let total = usage
+                .get("totalTokenCount")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(prompt + resp);
+            eprintln!("[ai] live usage: in={prompt} out={resp} total={total}");
+        }
         let Some(sc) = v.get("serverContent") else {
             if let Some(obj) = v.as_object() {
                 let unexpected: Vec<&str> = obj

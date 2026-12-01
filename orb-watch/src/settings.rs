@@ -2,6 +2,7 @@ use crate::{
     config::Config,
     wifi::{self, Network},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     sync::{
@@ -11,24 +12,109 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-const ITEMS: [&str; 6] = [
+
+const ITEMS: [&str; 4] = [
     "Wi-Fi",
     "Wrist brightness",
     "Dock brightness",
     "Volume",
-    "Countdown",
-    "Bubble level",
 ];
 const PREF: &str = "/etc/orb-watch.preferences";
-pub fn load(c: &mut Config) {
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct SavedPrefs {
+    wrist: u32,
+    dock: u32,
+    vol: u32,
+    translate_pair: usize,
+    translate_voice: bool,
+}
+
+fn parse_prefs_str(raw: &str) -> Option<(u32, u32, u32, Option<(usize, bool)>)> {
+    if let Ok(p) = serde_json::from_str::<SavedPrefs>(raw) {
+        return Some((p.wrist, p.dock, p.vol, Some((p.translate_pair, p.translate_voice))));
+    }
+    if let Ok([w, d, v]) = serde_json::from_str::<[u32; 3]>(raw) {
+        return Some((w, d, v, None));
+    }
+    None
+}
+
+pub fn load(c: &mut Config, translate_pair: &mut usize, translate_voice: &mut bool) {
     if let Ok(raw) = fs::read_to_string(PREF) {
-        if let Ok([w, d, v]) = serde_json::from_str::<[u32; 3]>(&raw) {
+        if let Some((w, d, v, trans)) = parse_prefs_str(&raw) {
             c.display.wrist_brightness = w.clamp(5, 255);
             c.display.dock_brightness = d.clamp(5, 255);
             c.audio.speaker_volume = v.min(150) as f32 / 100.;
+            if let Some((pair, voice)) = trans {
+                *translate_pair = pair;
+                *translate_voice = voice;
+            }
         }
     }
 }
+
+pub fn save_prefs(c: &Config, translate_pair: usize, translate_voice: bool) -> bool {
+    let payload = SavedPrefs {
+        wrist: c.display.wrist_brightness,
+        dock: c.display.dock_brightness,
+        vol: (c.audio.speaker_volume * 100.).round() as u32,
+        translate_pair,
+        translate_voice,
+    };
+    let Ok(data) = serde_json::to_string(&payload) else {
+        return false;
+    };
+    let tmp = format!("{PREF}.tmp");
+    fs::write(&tmp, data)
+        .and_then(|_| fs::rename(tmp, PREF))
+        .is_ok()
+}
+
+/// Standalone Countdown Timer picker (moved from Settings into App Drawer).
+#[derive(Debug, Clone)]
+pub struct TimerPicker {
+    pub minutes: i32,
+}
+
+impl Default for TimerPicker {
+    fn default() -> Self {
+        Self { minutes: 5 }
+    }
+}
+
+impl TimerPicker {
+    pub fn turn(&mut self, delta: i32) {
+        self.minutes = (self.minutes + delta.signum()).clamp(1, 180);
+    }
+
+    pub fn tap(&mut self, timer: &mut Option<Instant>) {
+        if timer.is_some() {
+            *timer = None;
+        } else {
+            *timer = Some(Instant::now() + Duration::from_secs(self.minutes as u64 * 60));
+        }
+    }
+
+    pub fn lines(&self, timer: Option<Instant>) -> [String; 3] {
+        match timer {
+            Some(dl) => {
+                let left = dl.saturating_duration_since(Instant::now()).as_secs().div_ceil(60);
+                [
+                    "Timer".into(),
+                    format!("{left} min left"),
+                    "Tap to cancel".into(),
+                ]
+            }
+            None => [
+                "Timer".into(),
+                format!("{} min", self.minutes),
+                "Turn / tap to start".into(),
+            ],
+        }
+    }
+}
+
 enum Page {
     Home,
     Edit,
@@ -71,7 +157,7 @@ impl Default for Menu {
 impl Menu {
     pub fn shortcut(&mut self, item: usize, c: &Config) {
         self.close();
-        self.item = item;
+        self.item = item.min(ITEMS.len() - 1);
         self.value = self.current(c);
         self.page = Page::Edit;
     }
@@ -91,7 +177,7 @@ impl Menu {
             1 => c.display.wrist_brightness as i32,
             2 => c.display.dock_brightness as i32,
             3 => (c.audio.speaker_volume * 100.).round() as i32,
-            _ => 5,
+            _ => 0,
         }
     }
     pub fn turn(&mut self, d: i32) -> Option<u32> {
@@ -111,8 +197,7 @@ impl Menu {
             Page::Edit => {
                 let (min, max, inc) = match self.item {
                     1 | 2 => (5, 255, 5),
-                    3 => (0, 150, 5),
-                    _ => (1, 180, 1),
+                    _ => (0, 150, 5),
                 };
                 self.value = (self.value + step * inc).clamp(min, max);
                 if matches!(self.item, 1 | 2) {
@@ -123,12 +208,11 @@ impl Menu {
         }
         None
     }
-    pub fn lines(&self, c: &Config, timer: Option<Instant>) -> [String; 3] {
+    pub fn lines(&self, c: &Config) -> [String; 3] {
         let val = |v: i32| match self.item {
             1 | 2 => format!("{}%", (v * 100 + 127) / 255),
             3 if v == 0 => "Muted".into(),
-            3 => format!("{v}%"),
-            _ => format!("{v} min"),
+            _ => format!("{v}%"),
         };
         match self.page {
             Page::Home => [
@@ -136,27 +220,13 @@ impl Menu {
                 ITEMS[self.item].into(),
                 match self.item {
                     0 => "Networks".into(),
-                    4 if timer.is_some() => format!(
-                        "{} min left",
-                        timer
-                            .unwrap()
-                            .saturating_duration_since(Instant::now())
-                            .as_secs()
-                            .div_ceil(60)
-                    ),
-                    5 => "Tilt to measure".into(),
                     _ => val(self.current(c)),
                 },
             ],
             Page::Edit => [
                 ITEMS[self.item].into(),
                 val(self.value),
-                if self.item == 4 {
-                    "Tap to start"
-                } else {
-                    "Tap to save"
-                }
-                .into(),
+                "Tap to save".into(),
             ],
             Page::Networks => match self.networks.get(self.cursor) {
                 Some(n) => [
@@ -186,13 +256,11 @@ impl Menu {
     pub fn connecting(&self) -> bool {
         matches!(self.page, Page::Busy)
     }
-    pub fn starts_level(&self) -> bool {
-        matches!(self.page, Page::Home) && self.item == 5
-    }
     pub fn tap(
         &mut self,
         c: &mut Config,
-        timer: &mut Option<Instant>,
+        translate_pair: usize,
+        translate_voice: bool,
         tx: mpsc::UnboundedSender<Update>,
     ) {
         match self.page {
@@ -201,28 +269,13 @@ impl Menu {
                 self.page = Page::Edit;
             }
             Page::Edit => {
-                if self.item == 4 {
-                    *timer = Some(Instant::now() + Duration::from_secs(self.value as u64 * 60));
-                    self.page = Page::Home;
-                    return;
-                }
                 let mut next = c.clone();
                 match self.item {
                     1 => next.display.wrist_brightness = self.value as u32,
                     2 => next.display.dock_brightness = self.value as u32,
                     _ => next.audio.speaker_volume = self.value as f32 / 100.,
                 }
-                let data = format!(
-                    "[{},{},{}]",
-                    next.display.wrist_brightness,
-                    next.display.dock_brightness,
-                    (next.audio.speaker_volume * 100.).round() as u32
-                );
-                let tmp = format!("{PREF}.tmp");
-                if fs::write(&tmp, data)
-                    .and_then(|_| fs::rename(tmp, PREF))
-                    .is_ok()
-                {
+                if save_prefs(&next, translate_pair, translate_voice) {
                     *c = next;
                     self.page = Page::Home
                 } else {
@@ -302,26 +355,27 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn edit_is_reversible_and_mute_is_reachable() {
         let mut menu = Menu::default();
         let mut cfg = Config::default();
         let (tx, _) = mpsc::unbounded_channel();
-        let mut timer = None;
         menu.turn(1);
-        menu.tap(&mut cfg, &mut timer, tx.clone());
+        menu.tap(&mut cfg, 0, true, tx.clone());
         assert!(menu.turn(1).is_some());
         menu.back();
         assert_eq!(cfg.display.wrist_brightness, 110);
         for _ in 0..3 {
             menu.turn(1);
         }
-        menu.tap(&mut cfg, &mut timer, tx);
+        menu.tap(&mut cfg, 0, true, tx);
         for _ in 0..40 {
             menu.turn(-1);
         }
-        assert_eq!(menu.lines(&cfg, timer)[1], "Muted");
+        assert_eq!(menu.lines(&cfg)[1], "Muted");
     }
+
     #[test]
     fn picker_does_not_display_password() {
         let mut menu = Menu::default();
@@ -329,10 +383,35 @@ mod tests {
         menu.cursor = 65;
         let mut c = Config::default();
         let (tx, _) = mpsc::unbounded_channel();
-        menu.tap(&mut c, &mut None, tx);
+        menu.tap(&mut c, 0, true, tx);
         assert_eq!(menu.password, "a");
-        assert_eq!(menu.lines(&c, None)[0], "Password / 1");
+        assert_eq!(menu.lines(&c)[0], "Password / 1");
         menu.back();
         assert!(menu.password.is_empty());
+    }
+
+    #[test]
+    fn legacy_and_extended_prefs_parse_cleanly() {
+        let legacy = parse_prefs_str("[120,30,90]").expect("legacy prefs");
+        assert_eq!(legacy, (120, 30, 90, None));
+
+        let extended = parse_prefs_str(
+            r#"{"wrist":140,"dock":25,"vol":80,"translate_pair":1,"translate_voice":false}"#,
+        )
+        .expect("extended prefs");
+        assert_eq!(extended, (140, 25, 80, Some((1, false))));
+    }
+
+    #[test]
+    fn timer_picker_starts_and_cancels() {
+        let mut tp = TimerPicker::default();
+        let mut t = None;
+        tp.turn(2);
+        assert_eq!(tp.minutes, 6);
+        tp.tap(&mut t);
+        assert!(t.is_some());
+        assert_eq!(tp.lines(t)[2], "Tap to cancel");
+        tp.tap(&mut t);
+        assert!(t.is_none());
     }
 }

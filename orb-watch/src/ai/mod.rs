@@ -1,4 +1,5 @@
 pub mod gemini_live;
+pub mod gemini_rest;
 pub mod groq;
 
 #[derive(Debug)]

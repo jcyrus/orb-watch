@@ -1,11 +1,16 @@
 pub mod ai_orb;
 pub mod clock;
+pub mod drawer;
 pub mod shade;
+pub mod translate;
 
+use crate::config::LanguagePair;
 use crate::hw::fb::{HEIGHT, WIDTH};
 use crate::hw::power::PowerState;
+use crate::translate::TranslatorState;
 use fontdue::Font;
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use std::time::Instant;
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockFace {
@@ -33,82 +38,338 @@ pub enum AiPhase {
 #[derive(Debug, Clone)]
 pub enum ScreenView {
     Clock(ClockFace),
-    Settings([String;3]),
-    Quick { brightness:u32, volume:u32, reveal:i32, face:ClockFace },
-    Level(Option<(i32,i32)>),
+    Drawer { selected: usize },
+    Translate,
+    Timer([String; 3]),
+    Settings([String; 3]),
+    Quick { brightness: u32, volume: u32, reveal: i32, face: ClockFace },
+    Level(Option<(i32, i32)>),
     Ai { phase: AiPhase, rms: f32, tick: u32 },
     Transcript { scroll: i32 },
     /// Critical battery countdown before graceful poweroff.
     Shutdown,
 }
 
+pub struct FontSet {
+    pub primary: Option<Font>,
+    pub fallback: Option<Font>,
+}
+
+impl FontSet {
+    pub fn load(font_path: &str, fallback_path: &str) -> Self {
+        let primary = std::fs::read(font_path)
+            .ok()
+            .and_then(|bytes| Font::from_bytes(bytes, fontdue::FontSettings::default()).ok());
+        if primary.is_some() {
+            eprintln!("[ui] loaded primary font from {font_path}");
+        } else {
+            eprintln!("[ui] no primary font at {font_path}; using minimal built-in glyphs");
+        }
+        let fallback = if fallback_path.is_empty() {
+            None
+        } else {
+            std::fs::read(fallback_path)
+                .ok()
+                .and_then(|bytes| Font::from_bytes(bytes, fontdue::FontSettings::default()).ok())
+        };
+        if fallback.is_some() {
+            eprintln!("[ui] loaded fallback font from {fallback_path}");
+        }
+        Self { primary, fallback }
+    }
+
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self {
+            primary: None,
+            fallback: None,
+        }
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.primary.is_some() || self.fallback.is_some()
+    }
+
+    fn pick(&self, ch: char) -> Option<&Font> {
+        if let Some(p) = self.primary.as_ref() {
+            if p.lookup_glyph_index(ch) != 0 {
+                return Some(p);
+            }
+        }
+        if let Some(fb) = self.fallback.as_ref() {
+            if fb.lookup_glyph_index(ch) != 0 {
+                return Some(fb);
+            }
+        }
+        self.primary.as_ref().or(self.fallback.as_ref())
+    }
+
+    pub fn advance_width(&self, ch: char, px: f32) -> f32 {
+        if let Some(font) = self.pick(ch) {
+            let w = font.metrics(ch, px).advance_width;
+            if w > 0.0 {
+                return w;
+            }
+        }
+        if is_wide_glyph(ch) {
+            px
+        } else {
+            px * 0.58
+        }
+    }
+}
+
+pub struct RenderContext<'a> {
+    pub power: &'a PowerState,
+    pub last_reply: &'a str,
+    pub status_banner: Option<&'a str>,
+    pub drawer_pair_badge: &'a str,
+    pub timer: Option<Instant>,
+    pub translator: &'a TranslatorState,
+    pub active_pair: &'a LanguagePair,
+}
+
 pub struct Renderer {
-    font: Option<Font>,
+    fonts: FontSet,
     pixmap: Pixmap,
 }
 
 impl Renderer {
-    pub fn new(font_path: &str) -> Self {
-        let font = std::fs::read(font_path)
-            .ok()
-            .and_then(|bytes| Font::from_bytes(bytes, fontdue::FontSettings::default()).ok());
-        if font.is_some() {
-            eprintln!("[ui] loaded TTF font from {font_path}");
-        } else {
-            eprintln!("[ui] no TTF font at {font_path}; using minimal built-in glyphs");
-        }
+    pub fn new(font_path: &str, fallback_font_path: &str) -> Self {
         Self {
-            font,
+            fonts: FontSet::load(font_path, fallback_font_path),
             pixmap: Pixmap::new(WIDTH as u32, HEIGHT as u32).expect("360x360 pixmap"),
         }
     }
 
-    pub fn render(
-        &mut self,
-        view: &ScreenView,
-        power: &PowerState,
-        last_reply: &str,
-        status_banner: Option<&str>,
-    ) -> &Pixmap {
+    pub fn fonts(&self) -> &FontSet {
+        &self.fonts
+    }
+
+    pub fn render(&mut self, view: &ScreenView, ctx: &RenderContext<'_>) -> &Pixmap {
         self.pixmap.fill(Color::BLACK);
 
         match view {
             ScreenView::Clock(face) => {
-                clock::draw(&mut self.pixmap, self.font.as_ref(), *face, power, status_banner);
+                clock::draw(&mut self.pixmap, &self.fonts, *face, ctx.power, ctx.status_banner);
+            }
+            ScreenView::Drawer { selected } => {
+                drawer::draw(
+                    &mut self.pixmap,
+                    &self.fonts,
+                    *selected,
+                    ctx.drawer_pair_badge,
+                    ctx.timer,
+                );
+            }
+            ScreenView::Translate => {
+                translate::draw(
+                    &mut self.pixmap,
+                    &self.fonts,
+                    ctx.translator,
+                    ctx.active_pair,
+                );
+            }
+            ScreenView::Timer(lines) | ScreenView::Settings(lines) => {
+                let accent = if matches!(view, ScreenView::Timer(_)) {
+                    (246, 193, 111)
+                } else {
+                    (146, 195, 192)
+                };
+                for (i, line) in lines.iter().enumerate() {
+                    draw_text_centered(
+                        &mut self.pixmap,
+                        &self.fonts,
+                        line,
+                        180.,
+                        [104., 180., 244.][i],
+                        if i == 1 { 28. } else { 19. },
+                        if i == 1 { (245, 245, 245) } else { accent },
+                    );
+                }
             }
             ScreenView::Ai { phase, rms, tick } => {
-                ai_orb::draw(&mut self.pixmap, self.font.as_ref(), *phase, *rms, *tick, last_reply);
+                ai_orb::draw(&mut self.pixmap, &self.fonts, *phase, *rms, *tick, ctx.last_reply);
             }
             ScreenView::Transcript { scroll } => {
-                ai_orb::draw_transcript(&mut self.pixmap, self.font.as_ref(), last_reply, *scroll);
+                ai_orb::draw_transcript(&mut self.pixmap, &self.fonts, ctx.last_reply, *scroll);
             }
-            ScreenView::Quick{brightness,volume,reveal,face}=>{
-                if *reveal<360 {clock::draw(&mut self.pixmap,self.font.as_ref(),*face,power,status_banner);}
-                shade::draw(&mut self.pixmap,self.font.as_ref(),*reveal,*brightness,*volume,power);
-            }
-            ScreenView::Level(position)=>{
-                draw_arc(&mut self.pixmap,180.,180.,92.,0.,0.999,2.,Color::from_rgba8(98,130,128,255));
-                draw_arc(&mut self.pixmap,180.,180.,14.,0.,0.999,2.,Color::WHITE);
-                if let Some((x,y))=position{
-                    let dx=*x as f32/4096.;let dy=*y as f32/4096.;let scale=85./dx.hypot(dy).max(1.);
-                    draw_arc(&mut self.pixmap,180.+dx*scale,180.+dy*scale,7.,0.,0.999,7.,Color::from_rgba8(146,220,197,255));
+            ScreenView::Quick { brightness, volume, reveal, face } => {
+                if *reveal < 360 {
+                    clock::draw(&mut self.pixmap, &self.fonts, *face, ctx.power, ctx.status_banner);
                 }
-                draw_text_centered(&mut self.pixmap,self.font.as_ref(),if position.is_some(){"Bubble level"}else{"Reading sensor"},180.,60.,18.,(180,204,202));
+                shade::draw(&mut self.pixmap, &self.fonts, *reveal, *brightness, *volume, ctx.power);
             }
-            ScreenView::Settings(lines) => {
-                for (i,line) in lines.iter().enumerate() {
-                    draw_text_centered(&mut self.pixmap,self.font.as_ref(),line,180.,[104.,180.,244.][i],if i==1 { 28. } else { 19. }, if i==1 {(245,245,245)} else {(146,195,192)});
+            ScreenView::Level(position) => {
+                draw_arc(&mut self.pixmap, 180., 180., 92., 0., 0.999, 2., Color::from_rgba8(98, 130, 128, 255));
+                draw_arc(&mut self.pixmap, 180., 180., 14., 0., 0.999, 2., Color::WHITE);
+                if let Some((x, y)) = position {
+                    let dx = *x as f32 / 4096.;
+                    let dy = *y as f32 / 4096.;
+                    let scale = 85. / dx.hypot(dy).max(1.);
+                    draw_arc(
+                        &mut self.pixmap,
+                        180. + dx * scale,
+                        180. + dy * scale,
+                        7.,
+                        0.,
+                        0.999,
+                        7.,
+                        Color::from_rgba8(146, 220, 197, 255),
+                    );
                 }
+                draw_text_centered(
+                    &mut self.pixmap,
+                    &self.fonts,
+                    if position.is_some() { "Bubble level" } else { "Reading sensor" },
+                    180.,
+                    60.,
+                    18.,
+                    (180, 204, 202),
+                );
             }
             ScreenView::Shutdown => {
                 draw_arc(&mut self.pixmap, 180.0, 180.0, 150.0, 0.0, 0.999, 8.0, Color::from_rgba8(235, 80, 70, 230));
-                draw_text_centered(&mut self.pixmap, self.font.as_ref(), "LOW BATTERY", 180.0, 160.0, 28.0, (255, 190, 185));
-                draw_text_centered(&mut self.pixmap, self.font.as_ref(), "SHUTTING DOWN", 180.0, 204.0, 20.0, (220, 160, 160));
+                draw_text_centered(&mut self.pixmap, &self.fonts, "LOW BATTERY", 180.0, 160.0, 28.0, (255, 190, 185));
+                draw_text_centered(&mut self.pixmap, &self.fonts, "SHUTTING DOWN", 180.0, 204.0, 20.0, (220, 160, 160));
             }
         }
 
         &self.pixmap
     }
+}
+
+pub fn fill_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: Color) {
+    let Some(path) = PathBuilder::from_circle(cx, cy, radius) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+pub fn draw_line(
+    pixmap: &mut Pixmap,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    color: Color,
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color(color);
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width,
+        line_cap: tiny_skia::LineCap::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+pub fn fill_pill(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    w: f32,
+    h: f32,
+    fill: Color,
+    border: Option<Color>,
+) {
+    let r = h / 2.0;
+    let x0 = cx - w / 2.0;
+    let y0 = cy - r;
+    let inner_w = (w - h).max(0.0);
+    let mut paint = Paint::default();
+    paint.set_color(fill);
+    paint.anti_alias = true;
+    if let Some(rect) = Rect::from_xywh(x0 + r, y0, inner_w, h) {
+        pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+    }
+    fill_circle(pixmap, x0 + r, cy, r, fill);
+    fill_circle(pixmap, x0 + w - r, cy, r, fill);
+
+    if let Some(stroke_col) = border {
+        draw_line(pixmap, x0 + r, y0 + 1.0, x0 + w - r, y0 + 1.0, 1.5, stroke_col);
+        draw_line(
+            pixmap,
+            x0 + r,
+            y0 + h - 1.0,
+            x0 + w - r,
+            y0 + h - 1.0,
+            1.5,
+            stroke_col,
+        );
+        draw_arc(pixmap, x0 + r, cy, r - 0.75, 0.5, 1.0, 1.5, stroke_col);
+        draw_arc(pixmap, x0 + w - r, cy, r - 0.75, 0.0, 0.5, 1.5, stroke_col);
+    }
+}
+
+fn is_wide_glyph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xAC00..=0xD7AF
+    )
+}
+
+/// Wraps UTF-8 text (including Vietnamese diacritics and spaceless CJK scripts) by pixel width.
+pub fn wrap_text_px(fonts: &FontSet, text: &str, px: f32, max_width: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let space_w = fonts.advance_width(' ', px);
+
+        for word in trimmed.split_whitespace() {
+            let word_w: f32 = word.chars().map(|c| fonts.advance_width(c, px)).sum();
+            if word_w > max_width {
+                if !cur.is_empty() {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                }
+                for ch in word.chars() {
+                    let cw = fonts.advance_width(ch, px);
+                    if !cur.is_empty() && cur_w + cw > max_width {
+                        lines.push(std::mem::take(&mut cur));
+                        cur_w = 0.0;
+                    }
+                    cur.push(ch);
+                    cur_w += cw;
+                }
+                continue;
+            }
+            if !cur.is_empty() && cur_w + space_w + word_w > max_width {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+                cur_w += space_w;
+            }
+            cur.push_str(word);
+            cur_w += word_w;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    lines
 }
 
 /// Draw an anti-aliased circular arc centered at (cx, cy), where 0 rad = 12 o'clock clockwise.
@@ -151,25 +412,28 @@ pub fn draw_arc(
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
-/// Draw centered text using `fontdue` when available, or a simple 7-segment/block fallback.
+/// Draw centered text using `FontSet` (`primary` + optional `fallback`), or a simple 5x7 fallback.
 pub fn draw_text_centered(
     pixmap: &mut Pixmap,
-    font: Option<&Font>,
+    fonts: &FontSet,
     text: &str,
     cx: f32,
     cy: f32,
     px: f32,
     rgb: (u8, u8, u8),
 ) {
-    let Some(font) = font else {
+    if !fonts.has_any() {
         draw_fallback_text(pixmap, text, cx, cy, (px / 10.0).max(2.0) as i32, rgb);
         return;
-    };
+    }
 
     let mut glyphs = Vec::with_capacity(text.len());
     let mut total_w = 0.0f32;
     let mut max_h = 0usize;
     for ch in text.chars() {
+        let Some(font) = fonts.pick(ch) else {
+            continue;
+        };
         let (metrics, bitmap) = font.rasterize(ch, px);
         total_w += metrics.advance_width;
         max_h = max_h.max(metrics.height);
@@ -305,5 +569,25 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_text_px_handles_english_vietnamese_and_cjk() {
+        let fonts = FontSet::empty();
+        let en = wrap_text_px(&fonts, "Where is the closest train station?", 22.0, 240.0);
+        assert!(en.len() >= 2);
+
+        let vi = wrap_text_px(&fonts, "Tiếng Việt rất đẹp và rõ ràng", 22.0, 240.0);
+        assert!(vi.len() >= 2);
+        assert!(vi.iter().all(|l| !l.is_empty()));
+
+        let zh = wrap_text_px(&fonts, "请问最近的地铁站在哪里，需要走多久？", 22.0, 220.0);
+        assert!(zh.len() >= 2);
+        assert_eq!(zh.concat(), "请问最近的地铁站在哪里，需要走多久？");
     }
 }

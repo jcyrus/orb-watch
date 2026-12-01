@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/orb-watch.toml";
@@ -10,6 +10,7 @@ pub struct Config {
     pub display: DisplayConfig,
     pub audio: AudioConfig,
     pub ai: AiConfig,
+    pub translator: TranslatorConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -22,6 +23,7 @@ pub struct DisplayConfig {
     pub dock_rotation: u8,
     pub default_face: String,
     pub font_path: String,
+    pub fallback_font_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -41,12 +43,56 @@ pub struct AiConfig {
     pub system_prompt: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguagePair {
+    pub a: String,
+    pub a_code: String,
+    pub b: String,
+    pub b_code: String,
+}
+
+impl LanguagePair {
+    pub fn new(
+        a: impl Into<String>,
+        a_code: impl Into<String>,
+        b: impl Into<String>,
+        b_code: impl Into<String>,
+    ) -> Self {
+        Self {
+            a: a.into(),
+            a_code: a_code.into(),
+            b: b.into(),
+            b_code: b_code.into(),
+        }
+    }
+
+    pub fn badge(&self) -> String {
+        format!("{} <-> {}", self.a_code, self.b_code)
+    }
+
+    pub fn subtitle(&self) -> String {
+        format!("{} / {}", self.a, self.b)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TranslatorConfig {
+    pub pairs: Vec<LanguagePair>,
+    pub speak_output: bool,
+    pub text_model: String,
+    pub temperature: Option<f32>,
+    pub live_temperature: Option<f32>,
+    pub silence_rms_threshold: f32,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             display: DisplayConfig::default(),
             audio: AudioConfig::default(),
             ai: AiConfig::default(),
+            translator: TranslatorConfig::default(),
         }
     }
 }
@@ -60,6 +106,7 @@ impl Default for DisplayConfig {
             dock_rotation: 1,
             default_face: "digital".to_string(),
             font_path: "/etc/orb-watch/font.ttf".to_string(),
+            fallback_font_path: "/etc/orb-watch/font-fallback.ttf".to_string(),
         }
     }
 }
@@ -85,7 +132,35 @@ impl Default for AiConfig {
     }
 }
 
+pub fn default_language_pairs() -> Vec<LanguagePair> {
+    vec![
+        LanguagePair::new("English", "EN", "Vietnamese", "VI"),
+        LanguagePair::new("English", "EN", "Chinese", "ZH"),
+    ]
+}
+
+impl Default for TranslatorConfig {
+    fn default() -> Self {
+        Self {
+            pairs: default_language_pairs(),
+            speak_output: true,
+            text_model: "models/gemini-2.5-flash-lite".to_string(),
+            temperature: Some(0.2),
+            live_temperature: None,
+            silence_rms_threshold: 0.008,
+        }
+    }
+}
+
 impl Config {
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let mut cfg: Config = toml::from_str(raw)?;
+        if cfg.translator.pairs.is_empty() {
+            cfg.translator.pairs = default_language_pairs();
+        }
+        Ok(cfg)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         if !p.exists() {
@@ -94,8 +169,46 @@ impl Config {
         }
         let raw = std::fs::read_to_string(p)
             .with_context(|| format!("reading config {}", p.display()))?;
-        let cfg: Config = toml::from_str(&raw)
-            .with_context(|| format!("parsing TOML {}", p.display()))?;
-        Ok(cfg)
+        Self::from_toml_str(&raw).with_context(|| format!("parsing TOML {}", p.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_toml_gets_default_translator_pairs() {
+        let legacy = r#"
+[display]
+wrist_sleep_secs = 12
+
+[ai]
+api_key = "test-key"
+"#;
+        let cfg = Config::from_toml_str(legacy).expect("parse legacy config");
+        assert_eq!(cfg.display.wrist_sleep_secs, 12);
+        assert_eq!(
+            cfg.display.fallback_font_path,
+            "/etc/orb-watch/font-fallback.ttf"
+        );
+        assert_eq!(cfg.translator.pairs.len(), 2);
+        assert_eq!(cfg.translator.pairs[0].badge(), "EN <-> VI");
+        assert_eq!(cfg.translator.pairs[1].badge(), "EN <-> ZH");
+        assert!(cfg.translator.speak_output);
+        assert_eq!(cfg.translator.text_model, "models/gemini-2.5-flash-lite");
+    }
+
+    #[test]
+    fn empty_pairs_falls_back_to_defaults() {
+        let raw = r#"
+[translator]
+pairs = []
+speak_output = false
+"#;
+        let cfg = Config::from_toml_str(raw).expect("parse empty pairs");
+        assert!(!cfg.translator.speak_output);
+        assert_eq!(cfg.translator.pairs.len(), 2);
+        assert_eq!(cfg.translator.pairs[0].subtitle(), "English / Vietnamese");
     }
 }

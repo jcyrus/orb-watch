@@ -28,13 +28,20 @@ No Tizen. No Wear OS. No phone pairing required. Just a lean ~30 MB RAM Alpine L
 
 ---
 
-### On-watch settings
+### App Drawer & Translator
 
-Drag down on the awake clock to reveal Quick settings. Release after a short pull to open it, or reverse the drag to cancel. Tap Brightness, Volume, Wi-Fi, or Full settings. Swipe up or press the bottom button to dismiss the panel. A tap on the awake clock also opens full Settings directly. Turn the bezel to browse or change a value, tap to select or save, and press the bottom button to go back. Wrist brightness, dock brightness and speaker volume persist across reboots.
+Swipe up or tap the awake clock to open the **App Drawer** (`Translate`, `Assistant`, `Timer`, `Level`, `Settings`). Turn the bezel to focus an app, tap the center or rim icon to open it, and swipe down or press the bottom button to return to the clock.
 
-In **Wi-Fi**, select a saved network or **Find networks** to scan. For a new WPA2-Personal network, turn the bezel through printable characters and tap to enter each one. **Delete** and **Join** sit next to **Space** at the ends of the wheel. An IP address confirms the local connection. The updated Alpine init script starts the DHCP client with its PID file so the app can request a fresh lease when switching networks. Existing installations need both the binary and the updated init script active.
+* **Translate:** Dedicated bidirectional Gemini translator (defaults to `EN <-> VI` and `EN <-> ZH` in `/etc/orb-watch.toml`), completely separate from the AI Assistant button and transcript. Hold the top button (or tap the center) to speak in either language with automatic detection:
+  * **VOICE** mode uses **Gemini Live** for real-time speech-to-speech + text.
+  * **TEXT** mode uses **Gemini Flash REST** (`gemini-2.5-flash-lite`) for low-cost text-only screen output (~78% lower token cost).
+  * Tap the top pill (or turn the bezel when idle) to switch language pairs; tap the bottom pill to toggle `VOICE` / `TEXT`.
+  * For Chinese (`ZH`) or other non-Latin scripts, copy a Noto Sans CJK/fallback `.ttf` to `/etc/orb-watch/font-fallback.ttf` on the watch (`display.fallback_font_path`).
+* **On-watch settings:** Drag down on the awake clock to reveal Quick settings (`Brightness`, `Volume`, `Wi-Fi`, `Full settings`), or open `Settings` from the App Drawer. Wrist brightness, dock brightness, speaker volume, and translator pair/mode persist across reboots.
 
-**Countdown** takes a duration in minutes and vibrates when it expires, including with the display blanked. **Bubble level** starts the recovered Tizen sensor loader on demand, waits for the hub, then reads the accelerometer. Leaving the view releases the sensor session. The image builder includes the runtime when the extracted blobs contain `tzlite.tar.gz`.
+  In **Wi-Fi**, select a saved network or **Find networks** to scan. For a new WPA2-Personal network, turn the bezel through printable characters and tap to enter each one. **Delete** and **Join** sit next to **Space** at the ends of the wheel. An IP address confirms the local connection. The updated Alpine init script starts the DHCP client with its PID file so the app can request a fresh lease when switching networks. Existing installations need both the binary and the updated init script active.
+
+* **Timer & Bubble level:** Located directly in the App Drawer. **Timer** takes a duration in minutes and vibrates when it expires, including with the display blanked. **Bubble level** starts the recovered Tizen sensor loader on demand, waits for the hub, then reads the accelerometer. Leaving the view releases the sensor session. The image builder includes the runtime when the extracted blobs contain `tzlite.tar.gz`.
 
 ## Architecture at a Glance
 
@@ -83,11 +90,14 @@ orb-watch/
 │   ├── Cargo.toml
 │   ├── deploy.sh                    # Cross-compile (cargo-zigbuild or OrbStack) + SSH deploy & restart
 │   └── src/
-│       ├── main.rs                  # Hybrid dock/wrist event loop + PTT orchestrator
+│       ├── main.rs                  # Hybrid dock/wrist event loop + app & PTT orchestrator
+│       ├── apps.rs                  # App Drawer registry & selection state
 │       ├── config.rs                # /etc/orb-watch.toml loader
+│       ├── settings.rs              # On-watch settings, Wi-Fi menu, Timer picker & prefs
+│       ├── translate.rs             # Translator state, token-minimized prompts & silence gate
 │       ├── hw/                      # fb.rs (/dev/fb0), input.rs (evdev), power.rs, audio.rs (ALSA pipes)
-│       ├── ui/                      # clock.rs (digital/analog + burn-in shift), ai_orb.rs (waveform/transcript)
-│       └── ai/                      # gemini_live.rs (WSS native audio), groq.rs (fallback stub)
+│       ├── ui/                      # clock.rs, drawer.rs, translate.rs, shade.rs, ai_orb.rs
+│       └── ai/                      # gemini_live.rs (WSS audio), gemini_rest.rs (Flash REST), groq.rs (stub)
 ├── docs/
 │   └── WEAROS_FLASH_PLAN.md         # Archived initial Wear OS dev-mode install notes
 └── tools/

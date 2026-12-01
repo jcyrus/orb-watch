@@ -1,6 +1,5 @@
 //! Quick settings geometry in logical framebuffer coordinates.
-use super::{draw_arc, draw_text_centered};
-use fontdue::Font;
+use super::{draw_arc, draw_text_centered, FontSet};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 
@@ -39,7 +38,7 @@ impl Settle {
 }
 pub fn draw(
     p: &mut Pixmap,
-    font: Option<&Font>,
+    font: &FontSet,
     reveal: i32,
     bright: u32,
     volume: u32,

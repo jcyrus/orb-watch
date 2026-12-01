@@ -1,12 +1,11 @@
 use crate::hw::power::PowerState;
-use crate::ui::{draw_text_centered, ClockFace};
+use crate::ui::{draw_text_centered, ClockFace, FontSet};
 use chrono::{Local, Timelike};
-use fontdue::Font;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 pub fn draw(
     pixmap: &mut Pixmap,
-    font: Option<&Font>,
+    font: &FontSet,
     face: ClockFace,
     power: &PowerState,
     status_banner: Option<&str>,

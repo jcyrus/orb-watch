@@ -6,6 +6,8 @@ wrist_brightness = 110
 dock_brightness = 28
 dock_rotation = 1          # 0=0°, 1=90° CW (upright on Samsung wireless dock), 2=180°, 3=270°
 default_face = "digital"   # "digital" | "analog"
+font_path = "/etc/orb-watch/font.ttf"
+fallback_font_path = "/etc/orb-watch/font-fallback.ttf"  # Optional Noto CJK/Thai/Arabic TTF
 
 [audio]
 speaker_volume = 0.85      # 0.0..1.5 software gain applied before aplay
@@ -17,3 +19,21 @@ api_key = "REPLACE_WITH_GOOGLE_AI_STUDIO_API_KEY"
 model = "models/gemini-3.8-live"  # or "models/gemini-3.8-live-extended-thinking"
 voice = "Aoede"
 system_prompt = "You are orb-watch, a concise wrist and desk voice assistant. Answer clearly in 1-2 short spoken sentences."
+
+[translator]
+speak_output = true
+text_model = "models/gemini-2.5-flash-lite"
+temperature = 0.2
+silence_rms_threshold = 0.008
+
+[[translator.pairs]]
+a = "English"
+a_code = "EN"
+b = "Vietnamese"
+b_code = "VI"
+
+[[translator.pairs]]
+a = "English"
+a_code = "EN"
+b = "Chinese"
+b_code = "ZH"
