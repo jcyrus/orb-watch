@@ -19,6 +19,23 @@ mkdir -p /run/wpa_supplicant /var/run/wpa_supplicant
 
 hostname orb-watch
 
+# Load factory Bluetooth MAC read-only from CSA (p1) into /run/bt_addr (never write p1)
+mkdir -p /tmp/csa-ro
+if mount -t ext4 -o ro /dev/mmcblk0p1 /tmp/csa-ro 2>/dev/null; then
+    BT_RAW=$(tr -dc '0-9A-Fa-f' < /tmp/csa-ro/bluetooth/.bd_addr 2>/dev/null || true)
+    umount /tmp/csa-ro 2>/dev/null || true
+    if [ "${#BT_RAW}" -eq 12 ]; then
+        echo "$BT_RAW" | sed 's/\(..\)/\1:/g; s/:$//' > /run/bt_addr
+        log "factory BT addr loaded"
+    fi
+fi
+rmdir /tmp/csa-ro 2>/dev/null || true
+
+# Ensure fallback DNS exists even when booted away from Wi-Fi (intercepted on tun0 :53)
+if [ ! -s /etc/resolv.conf ]; then
+    printf 'nameserver 1.1.1.1\n' > /etc/resolv.conf
+fi
+
 # Hold kernel wakelock and ensure Broadcom/ABOX firmware paths resolve
 echo orb-watch > /sys/power/wake_lock 2>/dev/null || true
 [ -f /vendor/data/r800dev/fw/bcmdhd_sta.bin ] || mount --bind /opt/r800dev/fw /vendor/data/r800dev/fw 2>/dev/null || true
@@ -54,6 +71,8 @@ fi
 
 # ---- Network (Wi-Fi) ----
 ip link set lo up
+echo 1 > /proc/sys/net/ipv4/conf/all/ignore_routes_with_linkdown 2>/dev/null || true
+echo 1 > /proc/sys/net/ipv4/conf/default/ignore_routes_with_linkdown 2>/dev/null || true
 for i in $(seq 1 20); do
     [ -d /sys/class/net/wlan0 ] && break
     sleep 1
@@ -65,6 +84,7 @@ SCAN_N=0
 if [ -d /sys/class/net/wlan0 ]; then
     ip link set wlan0 up >/tmp/ifup.log 2>&1
     IFUP_RC=$?
+    echo 1 > /proc/sys/net/ipv4/conf/wlan0/ignore_routes_with_linkdown 2>/dev/null || true
     MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || echo none)
     SCAN_N=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS ' || true)
     mkdir -p /etc/wpa_supplicant
@@ -132,6 +152,23 @@ log "dropbear SSH started on :22"
     [ -n "$WPA_ERR" ] || WPA_ERR=$(grep -viE 'ssid|psk|SUBNET' /tmp/wpa.log /tmp/ifup.log /tmp/dhcp.log 2>/dev/null | grep -v '^$' | tail -n 1 | cut -c 1-22)
     DHD_ERR=$(dmesg 2>/dev/null | grep -Ei 'bcmdhd|dhd_|dongle|fw_path' | grep -Ei 'fail|err|timeout|not found' | tail -n 1 | cut -c 1-22)
     ui_msg "R:WIFI TIMEOUT" "$FW_LINE" "IFUP=$IFUP_RC SCAN=$SCAN_N" "Y:MAC $MAC" "Y:WPA=$WPA_ST" "R:${WPA_ERR:-NO WPA ERR}" "R:${DHD_ERR:-NO DHD ERR}"
+) &
+
+# ---- orb-ble-tether daemon (userspace BLE L2CAP CoC + tun0 supervisor loop) ----
+mkdir -p /etc/orb-ble /run/orb-ble
+(
+    while :; do
+        if [ -x /usr/local/bin/orb-ble-tether ]; then
+            if [ -f /tmp/orb-ble-tether.log ] && [ "$(wc -c < /tmp/orb-ble-tether.log 2>/dev/null || echo 0)" -gt 262144 ]; then
+                tail -c 65536 /tmp/orb-ble-tether.log > /tmp/orb-ble-tether.log.tmp && mv /tmp/orb-ble-tether.log.tmp /tmp/orb-ble-tether.log
+            fi
+            /usr/local/bin/orb-ble-tether >>/tmp/orb-ble-tether.log 2>&1
+            log "orb-ble-tether exited rc=$?, restarting in 3s"
+            sleep 3
+        else
+            sleep 5
+        fi
+    done
 ) &
 
 # ---- orb-watch Rust daemon (unconditional supervisor loop) ----

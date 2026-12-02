@@ -14,6 +14,7 @@ No Tizen. No Wear OS. No phone pairing required. Just a lean ~30 MB RAM Alpine L
   * **Wrist:** Pure-black minimalist OLED clock that sleeps cleanly (`FB_BLANK_POWERDOWN`) and wakes on button, bezel, or touch.
   * **Dock:** Auto-detects the Samsung wireless charger, rotates 90° upright, dims with subtle OLED anti-burn-in pixel shift, and keeps the AI orb ready.
 * **Direct-Cloud Push-to-Talk AI:** Hold the top button to speak into the watch's built-in mic → live circular waveform → streams 16 kHz PCM over WebSocket to **Gemini Live API** (pluggable backend with Groq Free Tier fallback) → plays 24 kHz voice reply through the watch speaker + scrollable on-screen transcript.
+* **Always-On BLE iPhone Tethering (`ble-tether/` + `ios-bridge/`):** Userspace BLE 4.2 L2CAP CoC bridge (`orb-ble-tether` over `/dev/ttySAC5` + `trouble-host` + `tun0`/`smoltcp`) paired with the **OrbBridge** SwiftUI iOS companion app gives the watch seamless internet access when away from Wi-Fi and auto-pauses background Wi-Fi scanning. See [`docs/BLE_TETHER_PLAN.md`](docs/BLE_TETHER_PLAN.md).
 
 ---
 

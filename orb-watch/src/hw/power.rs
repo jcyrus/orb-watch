@@ -9,6 +9,7 @@ const BAT_CAP: &str = "/sys/class/power_supply/battery/capacity";
 const BAT_STATUS: &str = "/sys/class/power_supply/battery/status";
 const BAT_VOLTAGE: &str = "/sys/class/power_supply/battery/voltage_now";
 const VIBRATOR: &str = "/sys/class/timed_output/vibrator/enable";
+pub const BLE_STATUS_PATH: &str = "/run/orb-ble/status.json";
 
 /// Test hook: write `"<pct> [<millivolts>]"` here (tmpfs, cleared on reboot) to simulate battery
 /// readings, e.g. `echo "6 3700" > /tmp/orb-watch-fake-battery`. Delete the file to stop.
@@ -33,6 +34,45 @@ pub struct PowerState {
     pub voltage_mv: u32,
     pub charging_full: bool,
     pub wifi_up: bool,
+    pub ble_up: bool,
+    pub ble_bonded: bool,
+}
+
+impl PowerState {
+    /// True when the watch has internet reachability via either Wi-Fi or BLE tethering.
+    pub fn net_up(&self) -> bool {
+        self.wifi_up || self.ble_up
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Deserialize, Default)]
+pub struct BleStatusSnapshot {
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub bonded: bool,
+    #[serde(default)]
+    pub updated_epoch_ms: u64,
+}
+
+pub fn parse_ble_status_str(raw: &str, now_epoch_ms: u64) -> (bool, bool) {
+    let Ok(s) = serde_json::from_str::<BleStatusSnapshot>(raw) else {
+        return (false, false);
+    };
+    let same_era = (now_epoch_ms >= 1_700_000_000_000) == (s.updated_epoch_ms >= 1_700_000_000_000);
+    let fresh = !same_era || now_epoch_ms.abs_diff(s.updated_epoch_ms) <= 30_000;
+    (s.connected && fresh, s.bonded)
+}
+
+pub fn read_ble_status(path: &str) -> (bool, bool) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return (false, false);
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    parse_ble_status_str(&raw, now_ms)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +106,7 @@ pub fn read_power_state() -> PowerState {
     let wifi_up = fs::read_to_string("/sys/class/net/wlan0/operstate")
         .map(|s| s.trim() == "up")
         .unwrap_or(false);
+    let (ble_up, ble_bonded) = read_ble_status(BLE_STATUS_PATH);
 
     PowerState {
         docked,
@@ -74,6 +115,8 @@ pub fn read_power_state() -> PowerState {
         voltage_mv,
         charging_full,
         wifi_up,
+        ble_up,
+        ble_bonded,
     }
 }
 
@@ -190,5 +233,26 @@ mod tests {
     fn unreadable_gauge_never_triggers_shutdown() {
         assert_eq!(battery_level(&state(0, false, 0, false)), BatteryLevel::Ok);
         assert_eq!(battery_level(&state(0, false, 3400, false)), BatteryLevel::Critical);
+    }
+
+    #[test]
+    fn net_up_allows_wifi_or_ble() {
+        let mut p = PowerState::default();
+        assert!(!p.net_up());
+        p.ble_up = true;
+        assert!(p.net_up());
+        p.ble_up = false;
+        p.wifi_up = true;
+        assert!(p.net_up());
+        p.ble_up = true;
+        assert!(p.net_up());
+    }
+
+    #[test]
+    fn ble_status_parser_checks_freshness() {
+        let json = r#"{"connected":true,"bonded":true,"updated_epoch_ms":1764650000000}"#;
+        assert_eq!(parse_ble_status_str(json, 1764650005000), (true, true));
+        assert_eq!(parse_ble_status_str(json, 1764650060000), (false, true));
+        assert_eq!(parse_ble_status_str("not-json", 1764650005000), (false, false));
     }
 }

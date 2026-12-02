@@ -1,0 +1,50 @@
+[package]
+name = "orb-ble-tether"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace BLE L2CAP CoC tethering daemon (BCM43012 UART5 + trouble-host + tun0/smoltcp) for SM-R800"
+
+[[bin]]
+name = "orb-ble-tether"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bt-hci = { version = "0.10", features = ["serde"] }
+bt-hci-transport = "0.1"
+critical-section = { version = "1", features = ["std"] }
+embassy-futures = "0.1"
+embassy-time = { version = "0.5", features = ["std", "generic-queue-64"] }
+embedded-io = "0.7"
+embedded-io-async = "0.7"
+env_logger = "0.11"
+libc = "0.2"
+log = "0.4"
+rand = "0.8"
+rand_core = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+static_cell = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util", "signal", "process"] }
+trouble-host = { version = "0.8", features = [
+    "peripheral",
+    "gatt",
+    "derive",
+    "security",
+    "serde",
+    "connection-params-update",
+    "default-packet-pool",
+    "default-packet-pool-mtu-1024",
+    "default-packet-pool-size-32",
+    "l2cap-rx-queue-size-32",
+    "l2cap-tx-queue-size-32",
+    "log",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

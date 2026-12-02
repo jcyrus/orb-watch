@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    hw::power::{read_ble_status, BLE_STATUS_PATH},
     wifi::{self, Network},
 };
 use serde::{Deserialize, Serialize};
@@ -13,8 +14,9 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const ITEMS: [&str; 4] = [
+const ITEMS: [&str; 5] = [
     "Wi-Fi",
+    "Bluetooth",
     "Wrist brightness",
     "Dock brightness",
     "Volume",
@@ -117,6 +119,7 @@ impl TimerPicker {
 
 enum Page {
     Home,
+    Bluetooth,
     Edit,
     Networks,
     Password,
@@ -158,8 +161,12 @@ impl Menu {
     pub fn shortcut(&mut self, item: usize, c: &Config) {
         self.close();
         self.item = item.min(ITEMS.len() - 1);
-        self.value = self.current(c);
-        self.page = Page::Edit;
+        if self.item == 1 {
+            self.page = Page::Bluetooth;
+        } else {
+            self.value = self.current(c);
+            self.page = Page::Edit;
+        }
     }
     pub fn close(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -174,9 +181,9 @@ impl Menu {
     }
     fn current(&self, c: &Config) -> i32 {
         match self.item {
-            1 => c.display.wrist_brightness as i32,
-            2 => c.display.dock_brightness as i32,
-            3 => (c.audio.speaker_volume * 100.).round() as i32,
+            2 => c.display.wrist_brightness as i32,
+            3 => c.display.dock_brightness as i32,
+            4 => (c.audio.speaker_volume * 100.).round() as i32,
             _ => 0,
         }
     }
@@ -196,11 +203,11 @@ impl Menu {
             }
             Page::Edit => {
                 let (min, max, inc) = match self.item {
-                    1 | 2 => (5, 255, 5),
+                    2 | 3 => (5, 255, 5),
                     _ => (0, 150, 5),
                 };
                 self.value = (self.value + step * inc).clamp(min, max);
-                if matches!(self.item, 1 | 2) {
+                if matches!(self.item, 2 | 3) {
                     return Some(self.value as u32);
                 }
             }
@@ -208,10 +215,22 @@ impl Menu {
         }
         None
     }
+    fn ble_status_label() -> &'static str {
+        let (connected, bonded) = read_ble_status(BLE_STATUS_PATH);
+        if connected {
+            "Tethered"
+        } else if bonded {
+            "Waiting (Bonded)"
+        } else if std::path::Path::new(BLE_STATUS_PATH).exists() {
+            "Advertising"
+        } else {
+            "Off"
+        }
+    }
     pub fn lines(&self, c: &Config) -> [String; 3] {
         let val = |v: i32| match self.item {
-            1 | 2 => format!("{}%", (v * 100 + 127) / 255),
-            3 if v == 0 => "Muted".into(),
+            2 | 3 => format!("{}%", (v * 100 + 127) / 255),
+            4 if v == 0 => "Muted".into(),
             _ => format!("{v}%"),
         };
         match self.page {
@@ -220,8 +239,14 @@ impl Menu {
                 ITEMS[self.item].into(),
                 match self.item {
                     0 => "Networks".into(),
+                    1 => Self::ble_status_label().into(),
                     _ => val(self.current(c)),
                 },
+            ],
+            Page::Bluetooth => [
+                "Bluetooth".into(),
+                Self::ble_status_label().into(),
+                "Tap to re-pair".into(),
             ],
             Page::Edit => [
                 ITEMS[self.item].into(),
@@ -264,15 +289,31 @@ impl Menu {
         tx: mpsc::UnboundedSender<Update>,
     ) {
         match self.page {
-            Page::Home if self.item != 0 => {
+            Page::Home if self.item == 1 => {
+                self.page = Page::Bluetooth;
+            }
+            Page::Home if self.item > 1 => {
                 self.value = self.current(c);
                 self.page = Page::Edit;
+            }
+            Page::Bluetooth => {
+                let ok = std::process::Command::new("killall")
+                    .args(["-USR1", "orb-ble-tether"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                self.note = if ok {
+                    "Re-pair mode".into()
+                } else {
+                    "BT daemon offline".into()
+                };
+                self.page = Page::Message;
             }
             Page::Edit => {
                 let mut next = c.clone();
                 match self.item {
-                    1 => next.display.wrist_brightness = self.value as u32,
-                    2 => next.display.dock_brightness = self.value as u32,
+                    2 => next.display.wrist_brightness = self.value as u32,
+                    3 => next.display.dock_brightness = self.value as u32,
                     _ => next.audio.speaker_volume = self.value as f32 / 100.,
                 }
                 if save_prefs(&next, translate_pair, translate_voice) {
@@ -361,13 +402,14 @@ mod tests {
         let mut menu = Menu::default();
         let mut cfg = Config::default();
         let (tx, _) = mpsc::unbounded_channel();
-        menu.turn(1);
+        menu.turn(1); // Bluetooth
+        menu.turn(1); // Wrist brightness
         menu.tap(&mut cfg, 0, true, tx.clone());
         assert!(menu.turn(1).is_some());
         menu.back();
         assert_eq!(cfg.display.wrist_brightness, 110);
-        for _ in 0..3 {
-            menu.turn(1);
+        for _ in 0..4 {
+            menu.turn(1); // Volume
         }
         menu.tap(&mut cfg, 0, true, tx);
         for _ in 0..40 {

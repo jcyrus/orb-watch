@@ -6,10 +6,10 @@ use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
 pub const HEIGHT: i32 = 360;
 pub fn shortcut(x: i32, y: i32) -> Option<usize> {
     match (x, y) {
-        (48..=174, 81..=196) => Some(1),
-        (186..=312, 81..=196) => Some(3),
+        (48..=174, 81..=196) => Some(2),
+        (186..=312, 81..=196) => Some(4),
         (56..=304, 204..=255) => Some(0),
-        (84..=276, 258..=311) => Some(4),
+        (84..=276, 258..=311) => Some(5),
         _ => None,
     }
 }
@@ -123,19 +123,22 @@ pub fn draw(
         );
         draw_text_centered(p, font, label, x, top + 180., 18., (199, 212, 209));
     }
-    draw_text_centered(p, font, "Wi-Fi", 115., top + 229., 21., (242, 245, 240));
+    let (net_title, net_status, net_color) = if power.wifi_up {
+        ("Wi-Fi", "Connected", (158, 202, 191))
+    } else if power.ble_up {
+        ("Bluetooth", "Tethered", (96, 175, 255))
+    } else {
+        ("Wi-Fi", "Offline", (158, 202, 191))
+    };
+    draw_text_centered(p, font, net_title, 115., top + 229., 21., (242, 245, 240));
     draw_text_centered(
         p,
         font,
-        if power.wifi_up {
-            "Connected"
-        } else {
-            "Offline"
-        },
+        net_status,
         221.,
         top + 229.,
         18.,
-        (158, 202, 191),
+        net_color,
     );
     draw_text_centered(
         p,
@@ -153,7 +156,10 @@ mod tests {
     #[test]
     fn dial_gap_is_inactive() {
         assert_eq!(shortcut(180, 130), None);
-        assert_eq!(shortcut(249, 130), Some(3));
+        assert_eq!(shortcut(111, 130), Some(2));
+        assert_eq!(shortcut(249, 130), Some(4));
+        assert_eq!(shortcut(180, 230), Some(0));
+        assert_eq!(shortcut(180, 280), Some(5));
     }
     #[test]
     fn release_reaches_target() {

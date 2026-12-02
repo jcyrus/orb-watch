@@ -30,6 +30,8 @@ target/
 Cargo.lock
 build/out/
 *.log
+xcuserdata/
+ios-bridge/OrbBridge.xcodeproj/
 
 # OS / editor noise
 .DS_Store

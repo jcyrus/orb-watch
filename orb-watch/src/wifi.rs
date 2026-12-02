@@ -72,7 +72,10 @@ pub fn list(scan: bool) -> Result<Vec<Network>> {
         events
             .socket
             .set_read_timeout(Some(Duration::from_secs(8)))?;
-        c.cmd("SCAN")?;
+        if c.cmd("SCAN").is_err() {
+            std::thread::sleep(Duration::from_millis(500));
+            c.cmd("SCAN")?;
+        }
         let mut event = [0; 1024];
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {

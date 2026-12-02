@@ -153,7 +153,7 @@ async fn main() -> Result<()> {
     } else {
         cfg.display.wrist_brightness
     });
-    sync_wifi_power_save(&mut wifi_power_save, !power.docked);
+    sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
     let mut power_interval = tokio::time::interval(Duration::from_secs(2));
 
@@ -338,15 +338,21 @@ async fn main() -> Result<()> {
                             (updates, incoming) = mpsc::unbounded_channel();
                             app_origin = AppOrigin::Clock;
                             match ui::shade::shortcut(ex, ey) {
-                                Some(1) => menu.shortcut(if power.docked && !dock_bright { 2 } else { 1 }, &cfg),
-                                Some(3) => menu.shortcut(3, &cfg),
-                                Some(0) => menu.tap(
-                                    &mut cfg,
-                                    translator.pair_index,
-                                    translator.output == TranslateOutput::Voice,
-                                    updates.clone(),
-                                ),
-                                Some(4) => {}
+                                Some(2) => menu.shortcut(if power.docked && !dock_bright { 3 } else { 2 }, &cfg),
+                                Some(4) => menu.shortcut(4, &cfg),
+                                Some(0) => {
+                                    if !power.wifi_up && power.ble_up {
+                                        menu.shortcut(1, &cfg);
+                                    } else {
+                                        menu.tap(
+                                            &mut cfg,
+                                            translator.pair_index,
+                                            translator.output == TranslateOutput::Voice,
+                                            updates.clone(),
+                                        );
+                                    }
+                                }
+                                Some(5) => {}
                                 _ => continue,
                             }
                             view = ScreenView::Settings(menu.lines(&cfg));
@@ -623,7 +629,7 @@ async fn main() -> Result<()> {
                             if rt.is_busy() || translator.is_busy() {
                                 rt.abort_all().await;
                                 error_until = None;
-                                sync_wifi_power_save(&mut wifi_power_save, !power.docked);
+                                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
                                 translator.phase = TranslatePhase::Idle;
                             } else if matches!(translator.phase, TranslatePhase::PickPair) {
                                 translator.phase = TranslatePhase::Idle;
@@ -635,7 +641,7 @@ async fn main() -> Result<()> {
                         } else if rt.is_busy() {
                             rt.abort_all().await;
                             error_until = None;
-                            sync_wifi_power_save(&mut wifi_power_save, !power.docked);
+                            sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
                             view = ScreenView::Clock(face);
                             dirty = true;
                         } else if matches!(view, ScreenView::Drawer { .. }) {
@@ -827,7 +833,7 @@ async fn main() -> Result<()> {
                         rt.active_turn = None;
                         rt.silence_gate = None;
                         rt.turn_got_audio = false;
-                        sync_wifi_power_save(&mut wifi_power_save, !power.docked);
+                        sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
                         if is_translate {
                             translator.phase = TranslatePhase::Idle;
@@ -855,7 +861,7 @@ async fn main() -> Result<()> {
                         rt.active_turn = None;
                         rt.silence_gate = None;
                         rt.turn_got_audio = false;
-                        sync_wifi_power_save(&mut wifi_power_save, !power.docked);
+                        sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
                         if is_translate {
                             translator.error = short_error_label(&err);
@@ -874,10 +880,11 @@ async fn main() -> Result<()> {
             _ = power_interval.tick() => {
                 let prev_dock = power.docked;
                 let prev_wifi = power.wifi_up;
+                let prev_ble = power.ble_up;
                 let prev_bat = (power.battery_pct, power.battery_known, power.charging_full);
                 power = read_power_state();
                 let ai_busy = rt.is_busy();
-                sync_wifi_power_save(&mut wifi_power_save, !power.docked && !ai_busy);
+                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked && !ai_busy);
 
                 let raw_level = battery_level(&power);
                 let prev_level = batt_level;
@@ -928,7 +935,8 @@ async fn main() -> Result<()> {
                     });
                     last_activity = Instant::now();
                     dirty = true;
-                } else if (power.wifi_up != prev_wifi && matches!(view, ScreenView::Quick { .. }))
+                } else if ((power.wifi_up != prev_wifi || power.ble_up != prev_ble)
+                    && matches!(view, ScreenView::Quick { .. } | ScreenView::Clock(_)))
                     || ((power.battery_pct, power.battery_known, power.charging_full) != prev_bat
                         && (!matches!(view, ScreenView::Clock(_))
                             || power.docked
@@ -1096,10 +1104,10 @@ async fn start_assistant_turn(
     }
     rt.abort_all().await;
 
-    if !power.wifi_up {
+    if !power.net_up() {
         vibrate_ms(60);
         fb.set_brightness(cfg.display.wrist_brightness);
-        *last_reply = "NO WI-FI".to_string();
+        *last_reply = "OFFLINE (NO WI-FI/BT)".to_string();
         *view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
         *error_until = Some(Instant::now() + Duration::from_secs(3));
         return;
@@ -1118,7 +1126,7 @@ async fn start_assistant_turn(
     last_reply.clear();
     rt.turn_got_audio = false;
     fb.set_brightness(cfg.display.wrist_brightness);
-    sync_wifi_power_save(wifi_power_save, false);
+    sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
@@ -1145,7 +1153,7 @@ async fn start_assistant_turn(
             *view = ScreenView::Ai { phase: AiPhase::Listening, rms: 0.0, tick: 0 };
         }
         Err(e) => {
-            sync_wifi_power_save(wifi_power_save, !power.docked);
+            sync_wifi_power_save(wifi_power_save, power.wifi_up, !power.docked);
             *last_reply = short_error_label(&e.to_string());
             *view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
             *error_until = Some(Instant::now() + Duration::from_secs(4));
@@ -1171,10 +1179,10 @@ async fn start_translate_turn(
     }
     rt.abort_all().await;
 
-    if !power.wifi_up {
+    if !power.net_up() {
         vibrate_ms(60);
         fb.set_brightness(cfg.display.wrist_brightness);
-        translator.error = "NO WI-FI".to_string();
+        translator.error = "OFFLINE (NO WI-FI/BT)".to_string();
         translator.phase = TranslatePhase::Error;
         *error_until = Some(Instant::now() + Duration::from_secs(3));
         return;
@@ -1195,7 +1203,7 @@ async fn start_translate_turn(
     translator.error.clear();
     rt.turn_got_audio = false;
     fb.set_brightness(cfg.display.wrist_brightness);
-    sync_wifi_power_save(wifi_power_save, false);
+    sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
@@ -1248,7 +1256,7 @@ async fn start_translate_turn(
             translator.phase = TranslatePhase::Listening { tap_mode };
         }
         Err(e) => {
-            sync_wifi_power_save(wifi_power_save, !power.docked);
+            sync_wifi_power_save(wifi_power_save, power.wifi_up, !power.docked);
             translator.error = short_error_label(&e.to_string());
             translator.phase = TranslatePhase::Error;
             *error_until = Some(Instant::now() + Duration::from_secs(3));
@@ -1256,7 +1264,11 @@ async fn start_translate_turn(
     }
 }
 
-fn sync_wifi_power_save(current: &mut Option<bool>, want_enable: bool) {
+fn sync_wifi_power_save(current: &mut Option<bool>, wifi_up: bool, want_enable: bool) {
+    if !wifi_up {
+        *current = None;
+        return;
+    }
     if *current != Some(want_enable) {
         *current = Some(want_enable);
         tokio::spawn(async move {

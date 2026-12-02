@@ -1,0 +1,568 @@
+import CoreBluetooth
+import Foundation
+
+public enum BridgeStatus: Equatable {
+    case bluetoothOff(String)
+    case notPaired
+    case scanning
+    case waitingForWatch
+    case connectedWakingL2CAP
+    case connectedL2CAPReady
+
+    var label: String {
+        switch self {
+        case .bluetoothOff(let msg): return msg
+        case .notPaired: return "Not Paired"
+        case .scanning: return "Scanning for orb-watch..."
+        case .waitingForWatch: return "Waiting for Watch"
+        case .connectedWakingL2CAP: return "Connected · Opening L2CAP"
+        case .connectedL2CAPReady: return "Connected · L2CAP Ready"
+        }
+    }
+
+    var isOnline: Bool {
+        self == .connectedL2CAPReady
+    }
+}
+
+public struct DiscoveredWatch: Identifiable, Equatable {
+    public let id: UUID
+    public let name: String
+    public let rssi: Int
+}
+
+final class BLECentralBridge: NSObject, ObservableObject {
+    @Published var status: BridgeStatus = .notPaired
+    @Published var stats: MuxStats = MuxStats()
+    @Published var pairedWatchName: String?
+    @Published var discovered: [DiscoveredWatch] = []
+    @Published var logs: [String] = []
+    @Published var isScanning = false
+
+    private let pairedIdKey = "dev.orbwatch.bridge.pairedPeripheralUUID"
+    private let pairedNameKey = "dev.orbwatch.bridge.pairedPeripheralName"
+    private let serviceUUID = CBUUID(string: MuxConstants.serviceUUIDString)
+    private let psmCharUUID = CBUUID(string: MuxConstants.psmCharUUIDString)
+    private let wakeCharUUID = CBUUID(string: MuxConstants.controlWakeCharUUIDString)
+    private let timeSyncCharUUID = CBUUID(string: MuxConstants.timeSyncCharUUIDString)
+
+    private let bleQueue = DispatchQueue(label: "dev.orbwatch.ble")
+    private var centralManager: CBCentralManager!
+    private var targetPeripheral: CBPeripheral?
+    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+
+    private var psmChar: CBCharacteristic?
+    private var wakeChar: CBCharacteristic?
+    private var timeSyncChar: CBCharacteristic?
+    private var psm: UInt16 = MuxConstants.defaultSpsm
+
+    private var l2capChannel: CBL2CAPChannel?
+    private var streamPump: L2CAPStreamPump?
+    private let decoder = MuxFrameDecoder()
+    private var router: MuxRouter!
+    private var pingTimer: DispatchSourceTimer?
+    private var pingSeq: UInt64 = 0
+
+    override init() {
+        super.init()
+        pairedWatchName = UserDefaults.standard.string(forKey: pairedNameKey)
+        router = MuxRouter(
+            sendFrame: { [weak self] frame in
+                self?.sendMuxFrame(frame)
+            },
+            onStats: { [weak self] newStats in
+                DispatchQueue.main.async {
+                    self?.stats = newStats
+                }
+            },
+            log: { [weak self] msg in
+                self?.appendLog(msg)
+            }
+        )
+        centralManager = CBCentralManager(
+            delegate: self,
+            queue: bleQueue,
+            options: [
+                CBCentralManagerOptionRestoreIdentifierKey: "dev.orbwatch.bridge.central",
+                CBCentralManagerOptionShowPowerAlertKey: true,
+            ]
+        )
+    }
+
+    func startScan() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.centralManager.state == .poweredOn else {
+                self.appendLog("Bluetooth not powered on yet")
+                return
+            }
+            self.discoveredPeripherals.removeAll()
+            DispatchQueue.main.async {
+                self.discovered.removeAll()
+                self.isScanning = true
+                self.status = .scanning
+            }
+            self.centralManager.scanForPeripherals(
+                withServices: [self.serviceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            )
+            self.appendLog("Scanning for service \(self.serviceUUID.uuidString)")
+        }
+    }
+
+    func stopScan() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.centralManager.stopScan()
+            DispatchQueue.main.async {
+                self.isScanning = false
+                if self.targetPeripheral == nil {
+                    self.status = .notPaired
+                }
+            }
+        }
+    }
+
+    func pair(watchId: UUID) {
+        bleQueue.async { [weak self] in
+            guard let self, let peripheral = self.discoveredPeripherals[watchId] else { return }
+            self.centralManager.stopScan()
+            DispatchQueue.main.async { self.isScanning = false }
+            let name = peripheral.name ?? "orb-watch"
+            UserDefaults.standard.set(watchId.uuidString, forKey: self.pairedIdKey)
+            UserDefaults.standard.set(name, forKey: self.pairedNameKey)
+            DispatchQueue.main.async { self.pairedWatchName = name }
+            self.connectPeripheral(peripheral)
+        }
+    }
+
+    func reconnect() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            if let p = self.targetPeripheral {
+                self.connectPeripheral(p)
+            } else {
+                self.restorePairedOrWait()
+            }
+        }
+    }
+
+    func forgetWatch() {
+        bleQueue.async { [weak self] in
+            guard let self else { return }
+            self.centralManager.stopScan()
+            self.closeL2CAP()
+            if let p = self.targetPeripheral {
+                self.centralManager.cancelPeripheralConnection(p)
+            }
+            self.targetPeripheral = nil
+            UserDefaults.standard.removeObject(forKey: self.pairedIdKey)
+            UserDefaults.standard.removeObject(forKey: self.pairedNameKey)
+            DispatchQueue.main.async {
+                self.pairedWatchName = nil
+                self.status = .notPaired
+                self.isScanning = false
+            }
+            self.appendLog("Forgot paired watch")
+        }
+    }
+
+    private func restorePairedOrWait() {
+        guard centralManager.state == .poweredOn else { return }
+        if let p = targetPeripheral {
+            if p.state == .connected {
+                p.delegate = self
+                p.discoverServices([serviceUUID])
+            } else {
+                connectPeripheral(p)
+            }
+            return
+        }
+        guard let saved = UserDefaults.standard.string(forKey: pairedIdKey),
+              let uuid = UUID(uuidString: saved),
+              let restored = centralManager.retrievePeripherals(withIdentifiers: [uuid]).first
+        else {
+            DispatchQueue.main.async { self.status = .notPaired }
+            return
+        }
+        connectPeripheral(restored)
+    }
+
+    private func connectPeripheral(_ peripheral: CBPeripheral) {
+        targetPeripheral = peripheral
+        peripheral.delegate = self
+        DispatchQueue.main.async { self.status = .waitingForWatch }
+        appendLog("Pending connect -> \(peripheral.name ?? peripheral.identifier.uuidString)")
+        centralManager.connect(
+            peripheral,
+            options: [
+                CBConnectPeripheralOptionNotifyOnConnectionKey: true,
+                CBConnectPeripheralOptionNotifyOnDisconnectionKey: false,
+            ]
+        )
+    }
+
+    private func sendMuxFrame(_ frame: MuxFrame) {
+        do {
+            let encoded = try frame.encode()
+            bleQueue.async { [weak self] in
+                guard let self else { return }
+                if let pump = self.streamPump {
+                    pump.enqueueWrite(encoded)
+                    self.router.noteTxBytes(encoded.count)
+                } else {
+                    self.appendLog("L2CAP closed; cannot send \(frame.kind)")
+                }
+            }
+        } catch {
+            appendLog("Encode mux frame error: \(error)")
+        }
+    }
+
+    private func openL2CAPIfReady() {
+        guard let peripheral = targetPeripheral,
+              peripheral.state == .connected,
+              l2capChannel == nil
+        else { return }
+        DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+        appendLog("Opening L2CAP CoC SPSM 0x\(String(psm, radix: 16))")
+        peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
+    }
+
+    private func closeL2CAP() {
+        pingTimer?.cancel()
+        pingTimer = nil
+        streamPump?.stop()
+        streamPump = nil
+        l2capChannel = nil
+        decoder.reset()
+        router.resetAll()
+    }
+
+    private func startKeepaliveTimer() {
+        pingTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: bleQueue)
+        timer.schedule(deadline: .now() + 10, repeating: 20)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.streamPump != nil else { return }
+            self.pingSeq &+= 1
+            self.sendMuxFrame(.ping(seq: self.pingSeq, batteryPct: 0))
+        }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    private func writeTimeSync(to peripheral: CBPeripheral, char: CBCharacteristic) {
+        let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+        let tzOffset = Int32(TimeZone.current.secondsFromGMT())
+        var data = Data(capacity: 12)
+        var msLE = nowMs.littleEndian
+        var tzLE = tzOffset.littleEndian
+        withUnsafeBytes(of: &msLE) { data.append(contentsOf: $0) }
+        withUnsafeBytes(of: &tzLE) { data.append(contentsOf: $0) }
+        peripheral.writeValue(data, for: char, type: .withResponse)
+        appendLog("Synced wall clock to watch")
+    }
+
+    private func appendLog(_ line: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        let stamped = "[\(formatter.string(from: Date()))] \(line)"
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.logs.append(stamped)
+            if self.logs.count > 200 {
+                self.logs.removeFirst(self.logs.count - 200)
+            }
+        }
+    }
+}
+
+extension BLECentralBridge: CBCentralManagerDelegate {
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        appendLog("Restored CBCentralManager state in background")
+        if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
+           let first = peripherals.first
+        {
+            targetPeripheral = first
+            first.delegate = self
+        }
+    }
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            appendLog("Bluetooth powered on")
+            restorePairedOrWait()
+        case .poweredOff:
+            closeL2CAP()
+            DispatchQueue.main.async { self.status = .bluetoothOff("Bluetooth is Off") }
+        case .unauthorized:
+            DispatchQueue.main.async { self.status = .bluetoothOff("Bluetooth Permission Denied") }
+        case .unsupported:
+            DispatchQueue.main.async { self.status = .bluetoothOff("BLE Unsupported") }
+        default:
+            DispatchQueue.main.async { self.status = .bluetoothOff("Bluetooth Unavailable") }
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+            ?? peripheral.name
+            ?? "orb-watch"
+        discoveredPeripherals[peripheral.identifier] = peripheral
+        let item = DiscoveredWatch(id: peripheral.identifier, name: name, rssi: RSSI.intValue)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let idx = self.discovered.firstIndex(where: { $0.id == item.id }) {
+                self.discovered[idx] = item
+            } else {
+                self.discovered.append(item)
+            }
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        appendLog("Connected to \(peripheral.name ?? "orb-watch")")
+        DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+        psmChar = nil
+        wakeChar = nil
+        timeSyncChar = nil
+        peripheral.discoverServices([serviceUUID])
+    }
+
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        appendLog("Connect failed: \(error?.localizedDescription ?? "unknown")")
+        closeL2CAP()
+        if UserDefaults.standard.string(forKey: pairedIdKey) != nil {
+            connectPeripheral(peripheral)
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        appendLog("Disconnected: \(error?.localizedDescription ?? "clean")")
+        closeL2CAP()
+        if UserDefaults.standard.string(forKey: pairedIdKey) != nil {
+            connectPeripheral(peripheral)
+        } else {
+            DispatchQueue.main.async { self.status = .notPaired }
+        }
+    }
+}
+
+extension BLECentralBridge: CBPeripheralDelegate {
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if let error {
+            appendLog("Discover services error: \(error.localizedDescription)")
+            return
+        }
+        guard let svc = peripheral.services?.first(where: { $0.uuid == serviceUUID }) else {
+            appendLog("Orb tether GATT service missing")
+            return
+        }
+        peripheral.discoverCharacteristics([psmCharUUID, wakeCharUUID, timeSyncCharUUID], for: svc)
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if let error {
+            appendLog("Discover chars error: \(error.localizedDescription)")
+            return
+        }
+        for c in service.characteristics ?? [] {
+            switch c.uuid {
+            case psmCharUUID:
+                psmChar = c
+                peripheral.readValue(for: c)
+            case wakeCharUUID:
+                wakeChar = c
+                peripheral.setNotifyValue(true, for: c)
+            case timeSyncCharUUID:
+                timeSyncChar = c
+                writeTimeSync(to: peripheral, char: c)
+            default:
+                break
+            }
+        }
+        if psmChar == nil {
+            openL2CAPIfReady()
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        if let error {
+            appendLog("Char update error (\(characteristic.uuid)): \(error.localizedDescription)")
+            return
+        }
+        guard let value = characteristic.value else { return }
+        if characteristic.uuid == psmCharUUID, value.count >= 2 {
+            psm = UInt16(value[0]) | (UInt16(value[1]) << 8)
+            appendLog("Read L2CAP SPSM = 0x\(String(psm, radix: 16))")
+            openL2CAPIfReady()
+        } else if characteristic.uuid == wakeCharUUID, value.first == 0x01 {
+            appendLog("Received GATT WAKE from watch")
+            openL2CAPIfReady()
+        }
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
+        if let error {
+            appendLog("openL2CAPChannel failed: \(error.localizedDescription)")
+            return
+        }
+        guard let channel else { return }
+        l2capChannel = channel
+        decoder.reset()
+        let pump = L2CAPStreamPump(
+            channel: channel,
+            onBytes: { [weak self] data in
+                guard let self else { return }
+                self.router.noteRxBytes(data.count)
+                do {
+                    let frames = try self.decoder.push(data)
+                    for frame in frames {
+                        self.router.handleIncomingFrame(frame)
+                    }
+                } catch {
+                    self.appendLog("Mux decode error: \(error)")
+                }
+            },
+            onClosed: { [weak self] reason in
+                guard let self else { return }
+                self.bleQueue.async {
+                    self.appendLog("L2CAP stream closed: \(reason)")
+                    self.closeL2CAP()
+                    if self.targetPeripheral?.state == .connected {
+                        DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+                    }
+                }
+            }
+        )
+        streamPump = pump
+        pump.start()
+        startKeepaliveTimer()
+        DispatchQueue.main.async { self.status = .connectedL2CAPReady }
+        appendLog("L2CAP CoC stream ready (PSM 0x\(String(channel.psm, radix: 16)))")
+    }
+}
+
+/// Dedicated background `Thread` + `RunLoop` pumping `CBL2CAPChannel` Input/Output streams.
+private final class L2CAPStreamPump: NSObject, StreamDelegate {
+    private let channel: CBL2CAPChannel
+    private let onBytes: (Data) -> Void
+    private let onClosed: (String) -> Void
+
+    private var thread: Thread?
+    private var runLoop: RunLoop?
+    private var stopped = false
+    private let writeLock = NSLock()
+    private var writeQueue = Data()
+
+    init(channel: CBL2CAPChannel, onBytes: @escaping (Data) -> Void, onClosed: @escaping (String) -> Void) {
+        self.channel = channel
+        self.onBytes = onBytes
+        self.onClosed = onClosed
+    }
+
+    func start() {
+        let t = Thread { [weak self] in
+            self?.run()
+        }
+        t.name = "dev.orbwatch.l2cap"
+        t.qualityOfService = .userInitiated
+        thread = t
+        t.start()
+    }
+
+    func stop() {
+        stopped = true
+        if let rl = runLoop {
+            CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+                guard let self else { return }
+                self.channel.inputStream.close()
+                self.channel.outputStream.close()
+                CFRunLoopStop(CFRunLoopGetCurrent())
+            }
+            CFRunLoopWakeUp(rl.getCFRunLoop())
+        }
+    }
+
+    func enqueueWrite(_ data: Data) {
+        writeLock.lock()
+        writeQueue.append(data)
+        writeLock.unlock()
+
+        if let rl = runLoop {
+            CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+                self?.flushWrites()
+            }
+            CFRunLoopWakeUp(rl.getCFRunLoop())
+        }
+    }
+
+    private func run() {
+        let rl = RunLoop.current
+        runLoop = rl
+        channel.inputStream.delegate = self
+        channel.outputStream.delegate = self
+        channel.inputStream.schedule(in: rl, forMode: .default)
+        channel.outputStream.schedule(in: rl, forMode: .default)
+        channel.inputStream.open()
+        channel.outputStream.open()
+
+        while !stopped && rl.run(mode: .default, before: .distantFuture) {}
+        channel.inputStream.remove(from: rl, forMode: .default)
+        channel.outputStream.remove(from: rl, forMode: .default)
+    }
+
+    func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
+        switch eventCode {
+        case .hasBytesAvailable:
+            var buf = [UInt8](repeating: 0, count: 2048)
+            while channel.inputStream.hasBytesAvailable {
+                let n = channel.inputStream.read(&buf, maxLength: buf.count)
+                if n > 0 {
+                    onBytes(Data(buf[0..<n]))
+                } else {
+                    break
+                }
+            }
+        case .hasSpaceAvailable:
+            flushWrites()
+        case .endEncountered:
+            if !stopped {
+                stopped = true
+                onClosed("EOF")
+            }
+        case .errorOccurred:
+            if !stopped {
+                stopped = true
+                onClosed(aStream.streamError?.localizedDescription ?? "stream error")
+            }
+        default:
+            break
+        }
+    }
+
+    private func flushWrites() {
+        guard channel.outputStream.hasSpaceAvailable else { return }
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        while !writeQueue.isEmpty && channel.outputStream.hasSpaceAvailable {
+            let chunk = writeQueue.prefix(1024)
+            let written = chunk.withUnsafeBytes { raw -> Int in
+                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return channel.outputStream.write(ptr, maxLength: chunk.count)
+            }
+            if written > 0 {
+                writeQueue.removeFirst(written)
+            } else {
+                break
+            }
+        }
+    }
+}

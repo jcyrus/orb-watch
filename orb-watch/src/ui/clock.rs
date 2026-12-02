@@ -68,6 +68,23 @@ pub fn draw(
     if let Some(msg) = status_banner {
         draw_text_centered(pixmap, font, msg, cx, cy + 106.0, 16.0, (240, 180, 70));
     }
+
+    // Subtle network indicator dot near top of dial (teal=Wi-Fi, sky-blue=BLE tether)
+    let net_dot = if power.wifi_up {
+        Some(Color::from_rgba8(116, 197, 178, 255))
+    } else if power.ble_up {
+        Some(Color::from_rgba8(96, 175, 255, 255))
+    } else {
+        None
+    };
+    if let Some(color) = net_dot {
+        let dot_y = if matches!(face, ClockFace::Digital) {
+            cy - 118.0
+        } else {
+            cy + 52.0
+        };
+        draw_dot(pixmap, cx, dot_y, 3.5, color);
+    }
 }
 
 fn draw_analog_hands(pixmap: &mut Pixmap, cx: f32, cy: f32, hour: u32, min: u32) {

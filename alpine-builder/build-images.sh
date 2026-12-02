@@ -96,6 +96,7 @@ mkdir -p "$WORK/rootfs/sbin" \
          "$WORK/rootfs/etc/wpa_supplicant" \
          "$WORK/rootfs/etc/dropbear" \
          "$WORK/rootfs/etc/orb-watch" \
+         "$WORK/rootfs/etc/orb-ble" \
          "$WORK/rootfs/root/.ssh" \
          "$WORK/rootfs/opt/r800dev" \
          "$WORK/rootfs/vendor/data/r800dev/fw"
