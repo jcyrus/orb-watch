@@ -26,6 +26,13 @@ pub fn set_enabled(enable: bool) -> Result<()> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        let _ = Command::new("killall")
+            .args(["wpa_supplicant", "udhcpc"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file("/run/orb-dhcp.pid");
+        let _ = fs::remove_file("/var/run/wpa_supplicant/wlan0");
         return Ok(());
     }
 

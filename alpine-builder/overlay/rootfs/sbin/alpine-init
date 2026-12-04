@@ -44,6 +44,21 @@ echo -n /opt/r800dev/fw > /sys/module/firmware_class/parameters/path 2>/dev/null
 # Keep DECON/DSIM/panel on across fb0 close during boot (prevents flicker from fbmsg exit)
 echo 1 > /sys/module/decon/parameters/r800_keep_panel_on 2>/dev/null || true
 
+# Guarantee BCM47758 GNSS / sensor hub starts powered down in standby until needed
+echo 0 > /sys/class/sensors/ssp_sensor/enable 2>/dev/null || true
+echo 0 > /sys/class/gps/gps/gps_pwr_en 2>/dev/null || true
+
+# Apply persisted Deep Idle tuning (opt-in via /etc/orb-watch/deep-idle)
+if [ -f /etc/orb-watch/deep-idle ]; then
+    for c in 0 1; do echo 0 > /sys/devices/system/cpu/cpu$c/cpuidle/state1/disable 2>/dev/null || true; done
+    (
+        echo 1 > /sys/module/abox/parameters/r800_rtpm_poweroff 2>/dev/null || true
+        echo on > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
+        sleep 25
+        echo auto > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
+    ) &
+fi
+
 ui_msg() {
     if [ ! -x /usr/local/bin/orb-watch ] && [ -x /usr/local/bin/fbmsg ]; then
         /usr/local/bin/fbmsg "$@" 2>/dev/null || true
@@ -117,9 +132,13 @@ else
 fi
 
 # ---- SSH (Dropbear, key-only auth) ----
-mkdir -p /etc/dropbear
-dropbear -R -s -E -p 22 >/tmp/dropbear.log 2>&1 &
-log "dropbear SSH started on :22"
+if [ -f /etc/orb-watch/ssh-disabled ]; then
+    log "SSH disabled by user preference; skipping dropbear"
+else
+    mkdir -p /etc/dropbear
+    dropbear -R -s -E -p 22 >/tmp/dropbear.log 2>&1 &
+    log "dropbear SSH started on :22"
+fi
 
 # Wait briefly for IP, then sync NTP time (required for TLS & minimalist clock) and disarm deadman
 if [ ! -f /etc/orb-watch/wifi-disabled ]; then

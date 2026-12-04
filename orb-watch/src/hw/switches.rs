@@ -1,0 +1,356 @@
+//! Persisted hardware switches, kernel power-saving controls, and Power Saver profile for SM-R800.
+
+use crate::{
+    config::Config,
+    hw::power::{read_ble_status, BLE_STATUS_PATH},
+    wifi,
+};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path, process::{Command, Stdio}};
+
+pub const BLE_DISABLED_FLAG: &str = "/etc/orb-ble/disabled";
+pub const GPS_DISABLED_FLAG: &str = "/etc/orb-watch/gps-disabled";
+pub const SSH_DISABLED_FLAG: &str = "/etc/orb-watch/ssh-disabled";
+pub const DEEP_IDLE_FLAG: &str = "/etc/orb-watch/deep-idle";
+
+const GPS_PWR_EN_PATH: &str = "/sys/class/gps/gps/gps_pwr_en";
+const SSP_ENABLE_PATH: &str = "/sys/class/sensors/ssp_sensor/enable";
+const DECON_KEEP_PANEL_PATH: &str = "/sys/module/decon/parameters/r800_keep_panel_on";
+const ABOX_RTPM_POWEROFF_PATH: &str = "/sys/module/abox/parameters/r800_rtpm_poweroff";
+const ABOX_POWER_CONTROL_PATH: &str = "/sys/devices/platform/14a50000.abox/power/control";
+const CPU0_IDLE1_DISABLE_PATH: &str = "/sys/devices/system/cpu/cpu0/cpuidle/state1/disable";
+const CPU1_IDLE1_DISABLE_PATH: &str = "/sys/devices/system/cpu/cpu1/cpuidle/state1/disable";
+
+pub const POWER_SAVER_WRIST_BRIGHTNESS: u32 = 64;
+pub const POWER_SAVER_SLEEP_SECS: u64 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PowerSaverSnapshot {
+    pub wifi_enabled: bool,
+    pub ble_enabled: bool,
+    pub gps_enabled: bool,
+    pub ssh_enabled: bool,
+    pub wrist_brightness: u32,
+    pub wrist_sleep_secs: u64,
+}
+
+fn write_flag(dir: &str, path: &str, enable_flag: bool) -> bool {
+    if enable_flag {
+        fs::create_dir_all(dir).is_ok() && fs::write(path, b"1\n").is_ok()
+    } else {
+        fs::remove_file(path).is_ok() || !Path::new(path).exists()
+    }
+}
+
+pub fn ble_is_enabled() -> bool {
+    !Path::new(BLE_DISABLED_FLAG).exists()
+}
+
+pub fn set_ble_enabled(enable: bool) -> bool {
+    if !enable {
+        if !write_flag("/etc/orb-ble", BLE_DISABLED_FLAG, true) {
+            return false;
+        }
+        let _ = Command::new("killall").arg("orb-ble-tether").status();
+        if let Ok(entries) = fs::read_dir("/sys/class/rfkill") {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let ty = fs::read_to_string(dir.join("type")).unwrap_or_default();
+                if ty.trim() == "bluetooth" {
+                    let _ = fs::write(dir.join("state"), b"0\n");
+                }
+            }
+        }
+        let _ = fs::remove_file(BLE_STATUS_PATH);
+        true
+    } else {
+        write_flag("/etc/orb-ble", BLE_DISABLED_FLAG, false)
+    }
+}
+
+pub fn ble_status_label() -> &'static str {
+    if !ble_is_enabled() {
+        return "Off";
+    }
+    let (connected, bonded) = read_ble_status(BLE_STATUS_PATH);
+    if connected {
+        "Tethered"
+    } else if bonded {
+        "Waiting"
+    } else if Path::new(BLE_STATUS_PATH).exists() {
+        "Advertising"
+    } else {
+        "Starting"
+    }
+}
+
+pub fn gps_hub_enabled() -> bool {
+    !Path::new(GPS_DISABLED_FLAG).exists()
+}
+
+pub fn gps_pwr_active() -> Option<bool> {
+    fs::read_to_string(GPS_PWR_EN_PATH)
+        .ok()
+        .map(|s| s.trim() == "1")
+}
+
+/// Put the BCM47758 GNSS + SSP sensor hub into standby (`gps_pwr_en=0`, `ssp enable=0`).
+pub fn force_gps_standby() {
+    let _ = fs::write(SSP_ENABLE_PATH, b"0\n");
+    let _ = fs::write(GPS_PWR_EN_PATH, b"0\n");
+}
+
+pub fn set_gps_hub_enabled(enable: bool) -> bool {
+    if !enable {
+        if !write_flag("/etc/orb-watch", GPS_DISABLED_FLAG, true) {
+            return false;
+        }
+        let _ = Command::new("killall")
+            .args(["orb-sensor-session", "lhd"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        force_gps_standby();
+        true
+    } else {
+        write_flag("/etc/orb-watch", GPS_DISABLED_FLAG, false)
+    }
+}
+
+pub fn gps_status_label() -> &'static str {
+    if !gps_hub_enabled() {
+        "Off"
+    } else if gps_pwr_active() == Some(true) {
+        "Active"
+    } else {
+        "Standby"
+    }
+}
+
+pub fn ssh_enabled() -> bool {
+    !Path::new(SSH_DISABLED_FLAG).exists()
+}
+
+fn dropbear_running() -> bool {
+    Command::new("pidof")
+        .arg("dropbear")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+pub fn set_ssh_enabled(enable: bool) -> bool {
+    if !enable {
+        if !write_flag("/etc/orb-watch", SSH_DISABLED_FLAG, true) {
+            return false;
+        }
+        let _ = Command::new("killall")
+            .arg("dropbear")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        true
+    } else {
+        if !write_flag("/etc/orb-watch", SSH_DISABLED_FLAG, false) {
+            return false;
+        }
+        if !dropbear_running() {
+            let _ = fs::create_dir_all("/etc/dropbear");
+            let _ = Command::new("dropbear")
+                .args(["-R", "-s", "-E", "-p", "22"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        }
+        true
+    }
+}
+
+pub fn deep_idle_enabled() -> bool {
+    Path::new(DEEP_IDLE_FLAG).exists()
+}
+
+/// Apply panel power-down (`r800_keep_panel_on=0`), CPU state1, and ABOX runtime PM.
+pub fn apply_deep_idle(enable: bool) {
+    let keep_panel = if enable { b"0\n" } else { b"1\n" };
+    let cpu_idle_disable = if enable { b"0\n" } else { b"1\n" };
+    let abox_rtpm = if enable { b"1\n" } else { b"0\n" };
+    let abox_ctrl: &[u8] = if enable { b"auto\n" } else { b"on\n" };
+
+    let _ = fs::write(DECON_KEEP_PANEL_PATH, keep_panel);
+    let _ = fs::write(CPU0_IDLE1_DISABLE_PATH, cpu_idle_disable);
+    let _ = fs::write(CPU1_IDLE1_DISABLE_PATH, cpu_idle_disable);
+    let _ = fs::write(ABOX_RTPM_POWEROFF_PATH, abox_rtpm);
+    let _ = fs::write(ABOX_POWER_CONTROL_PATH, abox_ctrl);
+}
+
+pub fn set_deep_idle_enabled(enable: bool) -> bool {
+    if !write_flag("/etc/orb-watch", DEEP_IDLE_FLAG, enable) {
+        return false;
+    }
+    apply_deep_idle(enable);
+    true
+}
+
+pub fn nfc_status_label() -> &'static str {
+    if Path::new("/sys/class/nfc").exists() || Path::new("/dev/sec-nfc").exists() {
+        "Driver present"
+    } else {
+        "Off (no driver)"
+    }
+}
+
+pub fn wlan_ip_label() -> String {
+    let Ok(out) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "wlan0"])
+        .output()
+    else {
+        return "None".into();
+    };
+    if !out.status.success() {
+        return "None".into();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ip_addr_output(&text).unwrap_or_else(|| "None".into())
+}
+
+fn parse_ip_addr_output(out: &str) -> Option<String> {
+    let mut parts = out.split_whitespace();
+    while let Some(tok) = parts.next() {
+        if tok == "inet" {
+            return parts
+                .next()
+                .and_then(|cidr| cidr.split('/').next())
+                .map(ToString::to_string);
+        }
+    }
+    None
+}
+
+/// Apply Power Saver display caps to `Config` while capturing a pure snapshot.
+pub fn apply_power_saver_to_config(
+    cfg: &mut Config,
+    wifi_enabled: bool,
+    ble_enabled: bool,
+    gps_enabled: bool,
+    ssh_enabled: bool,
+) -> PowerSaverSnapshot {
+    let snap = PowerSaverSnapshot {
+        wifi_enabled,
+        ble_enabled,
+        gps_enabled,
+        ssh_enabled,
+        wrist_brightness: cfg.display.wrist_brightness,
+        wrist_sleep_secs: cfg.display.wrist_sleep_secs,
+    };
+    cfg.display.wrist_brightness = cfg
+        .display
+        .wrist_brightness
+        .clamp(5, POWER_SAVER_WRIST_BRIGHTNESS);
+    cfg.display.wrist_sleep_secs = POWER_SAVER_SLEEP_SECS;
+    snap
+}
+
+/// Restore display fields from a previously captured `PowerSaverSnapshot`.
+pub fn restore_power_saver_config(cfg: &mut Config, snap: &PowerSaverSnapshot) {
+    cfg.display.wrist_brightness = snap.wrist_brightness.clamp(5, 255);
+    cfg.display.wrist_sleep_secs = snap.wrist_sleep_secs.clamp(5, 300);
+}
+
+pub fn toggle_power_saver(
+    enable: bool,
+    cfg: &mut Config,
+    snapshot: &mut Option<PowerSaverSnapshot>,
+) -> bool {
+    if enable {
+        if snapshot.is_some() {
+            return true;
+        }
+        let snap = apply_power_saver_to_config(
+            cfg,
+            wifi::is_enabled(),
+            ble_is_enabled(),
+            gps_hub_enabled(),
+            ssh_enabled(),
+        );
+        let _ = wifi::set_enabled(false);
+        let _ = set_ble_enabled(false);
+        let _ = set_gps_hub_enabled(false);
+        let _ = set_ssh_enabled(false);
+        *snapshot = Some(snap);
+        true
+    } else {
+        let Some(snap) = snapshot.take() else {
+            return true;
+        };
+        restore_power_saver_config(cfg, &snap);
+        if snap.wifi_enabled {
+            let _ = wifi::set_enabled(true);
+        }
+        if snap.ble_enabled {
+            let _ = set_ble_enabled(true);
+        }
+        if snap.gps_enabled {
+            let _ = set_gps_hub_enabled(true);
+        }
+        if snap.ssh_enabled {
+            let _ = set_ssh_enabled(true);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_saver_snapshot_and_restore_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.display.wrist_brightness = 140;
+        cfg.display.wrist_sleep_secs = 15;
+
+        let snap = apply_power_saver_to_config(&mut cfg, true, false, true, true);
+        assert_eq!(cfg.display.wrist_brightness, POWER_SAVER_WRIST_BRIGHTNESS);
+        assert_eq!(cfg.display.wrist_sleep_secs, POWER_SAVER_SLEEP_SECS);
+        assert_eq!(
+            snap,
+            PowerSaverSnapshot {
+                wifi_enabled: true,
+                ble_enabled: false,
+                gps_enabled: true,
+                ssh_enabled: true,
+                wrist_brightness: 140,
+                wrist_sleep_secs: 15,
+            }
+        );
+
+        restore_power_saver_config(&mut cfg, &snap);
+        assert_eq!(cfg.display.wrist_brightness, 140);
+        assert_eq!(cfg.display.wrist_sleep_secs, 15);
+    }
+
+    #[test]
+    fn power_saver_preserves_already_dimmer_brightness() {
+        let mut cfg = Config::default();
+        cfg.display.wrist_brightness = 30;
+        let snap = apply_power_saver_to_config(&mut cfg, false, false, false, false);
+        assert_eq!(cfg.display.wrist_brightness, 30);
+        assert_eq!(snap.wrist_brightness, 30);
+    }
+
+    #[test]
+    fn nfc_reports_no_driver_on_host_or_r800() {
+        assert_eq!(nfc_status_label(), "Off (no driver)");
+    }
+
+    #[test]
+    fn parses_ip_addr_output_cleanly() {
+        let sample = "3: wlan0    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0\n";
+        assert_eq!(parse_ip_addr_output(sample).as_deref(), Some("192.168.1.42"));
+        assert_eq!(parse_ip_addr_output(""), None);
+    }
+}

@@ -1,12 +1,14 @@
 pub mod ai_orb;
 pub mod clock;
 pub mod drawer;
+pub mod settings;
 pub mod shade;
 pub mod translate;
 
 use crate::config::LanguagePair;
 use crate::hw::fb::{HEIGHT, WIDTH};
 use crate::hw::power::PowerState;
+use crate::settings::SettingsView;
 use crate::translate::TranslatorState;
 use fontdue::Font;
 use std::time::Instant;
@@ -41,8 +43,15 @@ pub enum ScreenView {
     Drawer { selected: usize },
     Translate,
     Timer([String; 3]),
-    Settings([String; 3]),
-    Quick { brightness: u32, volume: u32, reveal: i32, face: ClockFace },
+    Settings(SettingsView),
+    Notice { title: String, body: String, hint: String },
+    Quick {
+        brightness: u32,
+        reveal: i32,
+        face: ClockFace,
+        power_saver: bool,
+        focus: Option<usize>,
+    },
     Level(Option<(i32, i32)>),
     Ai { phase: AiPhase, rms: f32, tick: u32 },
     Transcript { scroll: i32 },
@@ -121,6 +130,7 @@ impl FontSet {
 
 pub struct RenderContext<'a> {
     pub power: &'a PowerState,
+    pub power_saver: bool,
     pub last_reply: &'a str,
     pub status_banner: Option<&'a str>,
     pub drawer_pair_badge: &'a str,
@@ -151,7 +161,14 @@ impl Renderer {
 
         match view {
             ScreenView::Clock(face) => {
-                clock::draw(&mut self.pixmap, &self.fonts, *face, ctx.power, ctx.status_banner);
+                clock::draw(
+                    &mut self.pixmap,
+                    &self.fonts,
+                    *face,
+                    ctx.power,
+                    ctx.power_saver,
+                    ctx.status_banner,
+                );
             }
             ScreenView::Drawer { selected } => {
                 drawer::draw(
@@ -170,12 +187,8 @@ impl Renderer {
                     ctx.active_pair,
                 );
             }
-            ScreenView::Timer(lines) | ScreenView::Settings(lines) => {
-                let accent = if matches!(view, ScreenView::Timer(_)) {
-                    (246, 193, 111)
-                } else {
-                    (146, 195, 192)
-                };
+            ScreenView::Timer(lines) => {
+                let accent = (246, 193, 111);
                 for (i, line) in lines.iter().enumerate() {
                     draw_text_centered(
                         &mut self.pixmap,
@@ -188,17 +201,46 @@ impl Renderer {
                     );
                 }
             }
+            ScreenView::Settings(view) => {
+                settings::draw(&mut self.pixmap, &self.fonts, view);
+            }
+            ScreenView::Notice { title, body, hint } => {
+                draw_text_centered(&mut self.pixmap, &self.fonts, title, 180., 104., 19., (146, 195, 192));
+                draw_text_centered(&mut self.pixmap, &self.fonts, body, 180., 180., 24., (245, 245, 245));
+                draw_text_centered(&mut self.pixmap, &self.fonts, hint, 180., 244., 16., (146, 195, 192));
+            }
             ScreenView::Ai { phase, rms, tick } => {
                 ai_orb::draw(&mut self.pixmap, &self.fonts, *phase, *rms, *tick, ctx.last_reply);
             }
             ScreenView::Transcript { scroll } => {
                 ai_orb::draw_transcript(&mut self.pixmap, &self.fonts, ctx.last_reply, *scroll);
             }
-            ScreenView::Quick { brightness, volume, reveal, face } => {
+            ScreenView::Quick {
+                brightness,
+                reveal,
+                face,
+                power_saver,
+                focus,
+            } => {
                 if *reveal < 360 {
-                    clock::draw(&mut self.pixmap, &self.fonts, *face, ctx.power, ctx.status_banner);
+                    clock::draw(
+                        &mut self.pixmap,
+                        &self.fonts,
+                        *face,
+                        ctx.power,
+                        ctx.power_saver,
+                        ctx.status_banner,
+                    );
                 }
-                shade::draw(&mut self.pixmap, &self.fonts, *reveal, *brightness, *volume, ctx.power);
+                shade::draw(
+                    &mut self.pixmap,
+                    &self.fonts,
+                    *reveal,
+                    *brightness,
+                    ctx.power,
+                    *power_saver,
+                    *focus,
+                );
             }
             ScreenView::Level(position) => {
                 draw_arc(&mut self.pixmap, 180., 180., 92., 0., 0.999, 2., Color::from_rgba8(98, 130, 128, 255));
@@ -412,17 +454,33 @@ pub fn draw_arc(
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
-/// Draw centered text using `FontSet` (`primary` + optional `fallback`), or a simple 5x7 fallback.
-pub fn draw_text_centered(
+#[derive(Clone, Copy)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Draw text using `FontSet` (`primary` + optional `fallback`), or a simple 5x7 fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_aligned(
     pixmap: &mut Pixmap,
     fonts: &FontSet,
     text: &str,
-    cx: f32,
+    anchor_x: f32,
     cy: f32,
     px: f32,
     rgb: (u8, u8, u8),
+    align: TextAlign,
 ) {
     if !fonts.has_any() {
+        let char_w = 6.0 * (px / 10.0).max(2.0);
+        let total_w = (text.chars().count() as f32) * char_w;
+        let cx = match align {
+            TextAlign::Left => anchor_x + total_w / 2.0,
+            TextAlign::Center => anchor_x,
+            TextAlign::Right => anchor_x - total_w / 2.0,
+        };
         draw_fallback_text(pixmap, text, cx, cy, (px / 10.0).max(2.0) as i32, rgb);
         return;
     }
@@ -440,7 +498,11 @@ pub fn draw_text_centered(
         glyphs.push((metrics, bitmap));
     }
 
-    let mut cursor_x = cx - total_w / 2.0;
+    let mut cursor_x = match align {
+        TextAlign::Left => anchor_x,
+        TextAlign::Center => anchor_x - total_w / 2.0,
+        TextAlign::Right => anchor_x - total_w,
+    };
     let baseline_y = cy + (max_h as f32) / 2.0;
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
@@ -470,6 +532,42 @@ pub fn draw_text_centered(
         }
         cursor_x += m.advance_width;
     }
+}
+
+pub fn draw_text_centered(
+    pixmap: &mut Pixmap,
+    fonts: &FontSet,
+    text: &str,
+    cx: f32,
+    cy: f32,
+    px: f32,
+    rgb: (u8, u8, u8),
+) {
+    draw_text_aligned(pixmap, fonts, text, cx, cy, px, rgb, TextAlign::Center);
+}
+
+pub fn draw_text_left(
+    pixmap: &mut Pixmap,
+    fonts: &FontSet,
+    text: &str,
+    x: f32,
+    cy: f32,
+    px: f32,
+    rgb: (u8, u8, u8),
+) {
+    draw_text_aligned(pixmap, fonts, text, x, cy, px, rgb, TextAlign::Left);
+}
+
+pub fn draw_text_right(
+    pixmap: &mut Pixmap,
+    fonts: &FontSet,
+    text: &str,
+    x: f32,
+    cy: f32,
+    px: f32,
+    rgb: (u8, u8, u8),
+) {
+    draw_text_aligned(pixmap, fonts, text, x, cy, px, rgb, TextAlign::Right);
 }
 
 /// Minimal built-in 5x7 pixel font for digits/uppercase so boot works even without a TTF installed.

@@ -14,6 +14,8 @@ cleanup(){
         kill -KILL "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
     fi
+    echo 0 > "$s/enable" 2>/dev/null || :
+    echo 0 > /sys/class/gps/gps/gps_pwr_en 2>/dev/null || :
     for d in $mounted; do umount "$t/$d" || :; done
     rmdir /run/orb-sensor-session.lock
 }

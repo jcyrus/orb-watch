@@ -16,6 +16,7 @@ case "${1:-}" in
         ;;
     spk-off)
         amixer -q -c 0 cset "name='SPK SPK On'" 0
+        amixer -q -c 0 cset "name='Codec Enable'" 0
         ;;
     mic-on)
         amixer -q -c 0 cset "name='ABOX UAIF0 width'" 16
@@ -37,6 +38,7 @@ case "${1:-}" in
     mic-off)
         amixer -q -c 0 cset "name='DMIC1 DMIC1 On'" 0
         amixer -q -c 0 cset "name='DMIC1 Switch'" 0
+        amixer -q -c 0 cset "name='Codec Enable'" 0
         ;;
     *)
         echo "usage: $0 {spk-on|spk-off|mic-on|mic-off}" >&2

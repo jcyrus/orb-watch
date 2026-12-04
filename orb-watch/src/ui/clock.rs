@@ -8,6 +8,7 @@ pub fn draw(
     font: &FontSet,
     face: ClockFace,
     power: &PowerState,
+    power_saver: bool,
     status_banner: Option<&str>,
 ) {
     let now = Local::now();
@@ -67,13 +68,17 @@ pub fn draw(
 
     if let Some(msg) = status_banner {
         draw_text_centered(pixmap, font, msg, cx, cy + 106.0, 16.0, (240, 180, 70));
+    } else if power_saver && !power.docked && matches!(face, ClockFace::Digital) {
+        draw_text_centered(pixmap, font, "SAVER", cx, cy + 106.0, 13.0, (246, 193, 111));
     }
 
-    // Subtle network indicator dot near top of dial (teal=Wi-Fi, sky-blue=BLE tether)
+    // Subtle network indicator dot near top of dial (teal=Wi-Fi, sky-blue=BLE tether, amber=Saver)
     let net_dot = if power.wifi_up {
         Some(Color::from_rgba8(116, 197, 178, 255))
     } else if power.ble_up {
         Some(Color::from_rgba8(96, 175, 255, 255))
+    } else if power_saver {
+        Some(Color::from_rgba8(246, 193, 111, 220))
     } else {
         None
     };

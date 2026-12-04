@@ -155,6 +155,7 @@ pub fn graceful_poweroff() -> ! {
     }
     unsafe {
         libc::sync();
+        #[cfg(target_os = "linux")]
         libc::reboot(libc::RB_POWER_OFF);
     }
     eprintln!("[power] reboot(RB_POWER_OFF) returned; halting event loop");
@@ -166,6 +167,13 @@ pub fn graceful_poweroff() -> ! {
 /// Trigger a short haptic click (milliseconds) on the SM-R800 ZTM620 vibration motor.
 pub fn vibrate_ms(ms: u32) {
     let _ = fs::write(VIBRATOR, ms.to_string());
+}
+
+/// Trigger a non-critical UI/PTT haptic click only when haptics are enabled in settings.
+pub fn vibrate_ui_ms(ms: u32, haptics_enabled: bool) {
+    if haptics_enabled {
+        vibrate_ms(ms);
+    }
 }
 
 /// Toggle `bcmdhd` Wi-Fi power save via `iw dev wlan0 set power_save on|off`.

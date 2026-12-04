@@ -17,7 +17,18 @@ impl Drop for Enabled {
         }
     }
 }
+struct GpsStandbyGuard;
+impl Drop for GpsStandbyGuard {
+    fn drop(&mut self) {
+        crate::hw::switches::force_gps_standby();
+    }
+}
+
 pub async fn run(tx: mpsc::Sender<(i32, i32)>) -> Result<()> {
+    if !crate::hw::switches::gps_hub_enabled() {
+        anyhow::bail!("GPS & Sensors off");
+    }
+    let _standby = GpsStandbyGuard;
     // Closing the child's input on view exit releases its loader and mounts.
     let helper = "/usr/local/bin/orb-sensor-session";
     let mut session = None;

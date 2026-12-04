@@ -17,10 +17,17 @@ use crate::hw::fb::Framebuffer;
 use crate::hw::input::{spawn_input_watchers, InputEvent};
 use crate::hw::power::{
     battery_level, graceful_poweroff, read_power_state, set_wifi_power_save, vibrate_ms,
-    BatteryLevel, PowerState,
+    vibrate_ui_ms, BatteryLevel, PowerState,
 };
+use crate::hw::switches::{
+    apply_deep_idle, ble_is_enabled, deep_idle_enabled, force_gps_standby, gps_hub_enabled,
+    set_ble_enabled, set_gps_hub_enabled, toggle_power_saver,
+};
+use crate::settings::ActionOutcome;
 use crate::translate::{SilenceGate, TranslateOutput, TranslatePhase, TranslatorState};
 use crate::ui::drawer::DrawerHit;
+use crate::ui::settings::SettingsHit;
+use crate::ui::shade::ShadeHit;
 use crate::ui::translate::TranslateHit;
 use crate::ui::{wrap_text_px, AiPhase, ClockFace, RenderContext, Renderer, ScreenView};
 use anyhow::Result;
@@ -99,19 +106,24 @@ impl TurnRuntime {
 async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut cfg = Config::load(DEFAULT_CONFIG_PATH)?;
-    let mut saved_pair = 0usize;
-    let mut saved_voice = cfg.translator.speak_output;
-    settings::load(&mut cfg, &mut saved_pair, &mut saved_voice);
+    let mut prefs = settings::load(&mut cfg);
+    force_gps_standby();
+    if deep_idle_enabled() {
+        apply_deep_idle(true);
+    }
 
     let mut drawer = DrawerState::default();
-    let mut translator = TranslatorState::new(saved_voice);
-    translator.pair_index = saved_pair.min(cfg.translator.pairs.len().saturating_sub(1));
+    let mut translator = TranslatorState::new(prefs.translate_voice);
+    translator.pair_index = prefs
+        .translate_pair
+        .min(cfg.translator.pairs.len().saturating_sub(1));
     let mut timer_picker = settings::TimerPicker::default();
     let mut app_origin = AppOrigin::Clock;
 
     let (level_tx, mut level_rx) = mpsc::channel(1);
     let mut wake_touch = false;
     let mut shade_origin = 0;
+    let mut quick_focus: Option<usize> = None;
     let mut settling: Option<ui::shade::Settle> = None;
     let mut level_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
     let mut menu = settings::Menu::default();
@@ -221,17 +233,26 @@ async fn main() -> Result<()> {
             }
             _ = async { level_task.as_mut().unwrap().await }, if level_task.is_some() => {
                 level_task = None;
-                view = ScreenView::Settings([
-                    "Bubble level".into(),
-                    "Sensor unavailable".into(),
-                    "Bottom to return".into(),
-                ]);
+                let disabled = !gps_hub_enabled();
+                view = ScreenView::Notice {
+                    title: "BUBBLE LEVEL".into(),
+                    body: if disabled {
+                        "GPS & Sensors off".into()
+                    } else {
+                        "Sensor unavailable".into()
+                    },
+                    hint: if disabled {
+                        "Enable in Settings".into()
+                    } else {
+                        "Bottom to return".into()
+                    },
+                };
                 dirty = true;
             }
             Some(update) = incoming.recv() => {
                 if matches!(view, ScreenView::Settings(_)) {
                     menu.update(update);
-                    view = ScreenView::Settings(menu.lines(&cfg));
+                    view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
                     dirty = true;
                 }
             }
@@ -289,6 +310,9 @@ async fn main() -> Result<()> {
                             && (vertical_shade || partial)
                         {
                             let reveal = (shade_origin + dy).clamp(0, 360);
+                            if shade_origin == 0 {
+                                quick_focus = None;
+                            }
                             view = ScreenView::Quick {
                                 reveal,
                                 face,
@@ -297,7 +321,8 @@ async fn main() -> Result<()> {
                                 } else {
                                     cfg.display.wrist_brightness
                                 },
-                                volume: (volume * 100.).round() as u32,
+                                power_saver: prefs.power_saver.is_some(),
+                                focus: quick_focus,
                             };
                             settling = if released {
                                 Some(ui::shade::Settle::new(
@@ -311,6 +336,17 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         if !released {
+                            continue;
+                        }
+
+                        // Vertical swipe scroll inside Settings
+                        if matches!(view, ScreenView::Settings(_)) && dy.abs() > 28 && dy.abs() > dx {
+                            let dir = if dy < 0 { 1 } else { -1 };
+                            if let Some(v) = menu.turn(dir) {
+                                fb.set_brightness(v);
+                            }
+                            view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
+                            dirty = true;
                             continue;
                         }
 
@@ -334,28 +370,130 @@ async fn main() -> Result<()> {
 
                         // Tap handling for screen-specific hit targets
                         if matches!(view, ScreenView::Quick { .. }) {
-                            menu.close();
-                            (updates, incoming) = mpsc::unbounded_channel();
-                            app_origin = AppOrigin::Clock;
-                            match ui::shade::shortcut(ex, ey) {
-                                Some(2) => menu.shortcut(if power.docked && !dock_bright { 3 } else { 2 }, &cfg),
-                                Some(4) => menu.shortcut(4, &cfg),
-                                Some(0) => {
-                                    if !power.wifi_up && power.ble_up {
-                                        menu.shortcut(1, &cfg);
-                                    } else {
-                                        menu.tap(
-                                            &mut cfg,
-                                            translator.pair_index,
-                                            translator.output == TranslateOutput::Voice,
-                                            updates.clone(),
-                                        );
+                            if let Some(hit) = ui::shade::hit_test(ex, ey) {
+                                match hit {
+                                    ShadeHit::Wifi => {
+                                        let target = !wifi::is_enabled();
+                                        let _ = wifi::set_enabled(target);
+                                        power = read_power_state();
+                                        vibrate_ui_ms(18, prefs.haptics_enabled);
+                                        quick_focus = Some(0);
+                                        view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
+                                    }
+                                    ShadeHit::Bluetooth => {
+                                        let target = !ble_is_enabled();
+                                        let _ = set_ble_enabled(target);
+                                        power = read_power_state();
+                                        vibrate_ui_ms(18, prefs.haptics_enabled);
+                                        quick_focus = Some(1);
+                                        view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
+                                    }
+                                    ShadeHit::GpsHub => {
+                                        let target = !gps_hub_enabled();
+                                        let _ = set_gps_hub_enabled(target);
+                                        power = read_power_state();
+                                        vibrate_ui_ms(18, prefs.haptics_enabled);
+                                        quick_focus = Some(2);
+                                        view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
+                                    }
+                                    ShadeHit::PowerSaver => {
+                                        let target = prefs.power_saver.is_none();
+                                        toggle_power_saver(target, &mut cfg, &mut prefs.power_saver);
+                                        settings::save_prefs(&cfg, &prefs);
+                                        fb.set_brightness(if power.docked && !dock_bright {
+                                            cfg.display.dock_brightness
+                                        } else {
+                                            cfg.display.wrist_brightness
+                                        });
+                                        power = read_power_state();
+                                        vibrate_ui_ms(22, prefs.haptics_enabled);
+                                        quick_focus = Some(3);
+                                        view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
+                                    }
+                                    ShadeHit::Brightness => {
+                                        menu.close();
+                                        (updates, incoming) = mpsc::unbounded_channel();
+                                        app_origin = AppOrigin::Clock;
+                                        menu.open_brightness_shortcut(power.docked && !dock_bright, &cfg);
+                                        view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
+                                    }
+                                    ShadeHit::Settings => {
+                                        menu.close();
+                                        (updates, incoming) = mpsc::unbounded_channel();
+                                        app_origin = AppOrigin::Clock;
+                                        view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
                                     }
                                 }
-                                Some(5) => {}
-                                _ => continue,
+                                dirty = true;
                             }
-                            view = ScreenView::Settings(menu.lines(&cfg));
+                            continue;
+                        }
+
+                        if matches!(view, ScreenView::Settings(_)) {
+                            let outcome = if menu.is_list() {
+                                match ui::settings::hit_test(ex, ey) {
+                                    Some(SettingsHit::PrevRow) => {
+                                        menu.turn(-1);
+                                        ActionOutcome::None
+                                    }
+                                    Some(SettingsHit::NextRow) => {
+                                        menu.turn(1);
+                                        ActionOutcome::None
+                                    }
+                                    Some(SettingsHit::Center) => {
+                                        menu.tap(&mut cfg, &mut prefs, updates.clone())
+                                    }
+                                    None => ActionOutcome::None,
+                                }
+                            } else {
+                                menu.tap(&mut cfg, &mut prefs, updates.clone())
+                            };
+                            match outcome {
+                                ActionOutcome::PowerOff => {
+                                    let _ = fb.set_power(false);
+                                    graceful_poweroff();
+                                }
+                                ActionOutcome::Toggled => {
+                                    vibrate_ui_ms(18, prefs.haptics_enabled);
+                                    power = read_power_state();
+                                    fb.set_brightness(if power.docked && !dock_bright {
+                                        cfg.display.dock_brightness
+                                    } else {
+                                        cfg.display.wrist_brightness
+                                    });
+                                }
+                                ActionOutcome::Saved => {
+                                    vibrate_ui_ms(15, prefs.haptics_enabled);
+                                    volume = cfg.audio.speaker_volume;
+                                    fb.set_brightness(if power.docked && !dock_bright {
+                                        cfg.display.dock_brightness
+                                    } else {
+                                        cfg.display.wrist_brightness
+                                    });
+                                }
+                                ActionOutcome::Closed => {
+                                    vibrate_ui_ms(15, prefs.haptics_enabled);
+                                    volume = cfg.audio.speaker_volume;
+                                    fb.set_brightness(if power.docked && !dock_bright {
+                                        cfg.display.dock_brightness
+                                    } else {
+                                        cfg.display.wrist_brightness
+                                    });
+                                    view = return_view(app_origin, face, &drawer);
+                                    dirty = true;
+                                    continue;
+                                }
+                                ActionOutcome::None => {
+                                    volume = cfg.audio.speaker_volume;
+                                }
+                            }
+                            view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
+                            dirty = true;
+                            continue;
+                        }
+
+                        if matches!(view, ScreenView::Notice { .. }) {
+                            view = return_view(app_origin, face, &drawer);
                             dirty = true;
                             continue;
                         }
@@ -378,13 +516,21 @@ async fn main() -> Result<()> {
                                         view = ScreenView::Timer(timer_picker.lines(timer));
                                     }
                                     AppId::Level => {
-                                        level_task = Some(tokio::spawn(level::run(level_tx.clone())));
-                                        view = ScreenView::Level(None);
+                                        if !gps_hub_enabled() {
+                                            view = ScreenView::Notice {
+                                                title: "BUBBLE LEVEL".into(),
+                                                body: "GPS & Sensors off".into(),
+                                                hint: "Enable in Settings".into(),
+                                            };
+                                        } else {
+                                            level_task = Some(tokio::spawn(level::run(level_tx.clone())));
+                                            view = ScreenView::Level(None);
+                                        }
                                     }
                                     AppId::Settings => {
                                         menu.close();
                                         (updates, incoming) = mpsc::unbounded_channel();
-                                        view = ScreenView::Settings(menu.lines(&cfg));
+                                        view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
                                     }
                                 }
                                 dirty = true;
@@ -398,11 +544,9 @@ async fn main() -> Result<()> {
                                     TranslateHit::TopPill => {
                                         if matches!(translator.phase, TranslatePhase::PickPair) {
                                             translator.phase = TranslatePhase::Idle;
-                                            settings::save_prefs(
-                                                &cfg,
-                                                translator.pair_index,
-                                                translator.output == TranslateOutput::Voice,
-                                            );
+                                            prefs.translate_pair = translator.pair_index;
+                                            prefs.translate_voice = translator.output == TranslateOutput::Voice;
+                                            settings::save_prefs(&cfg, &prefs);
                                         } else if matches!(translator.phase, TranslatePhase::Idle | TranslatePhase::Error) {
                                             error_until = None;
                                             translator.phase = TranslatePhase::PickPair;
@@ -413,25 +557,21 @@ async fn main() -> Result<()> {
                                             error_until = None;
                                             translator.toggle_output();
                                             translator.phase = TranslatePhase::Idle;
-                                            settings::save_prefs(
-                                                &cfg,
-                                                translator.pair_index,
-                                                translator.output == TranslateOutput::Voice,
-                                            );
+                                            prefs.translate_pair = translator.pair_index;
+                                            prefs.translate_voice = translator.output == TranslateOutput::Voice;
+                                            settings::save_prefs(&cfg, &prefs);
                                         }
                                     }
                                     TranslateHit::Center => {
                                         match translator.phase {
                                             TranslatePhase::Listening { tap_mode: true } => {
-                                                stop_mic_for_reply(&mut rt, &mut translator, &mut view).await;
+                                                stop_mic_for_reply(&mut rt, &mut translator, &mut view, prefs.haptics_enabled).await;
                                             }
                                             TranslatePhase::PickPair => {
                                                 translator.phase = TranslatePhase::Idle;
-                                                settings::save_prefs(
-                                                    &cfg,
-                                                    translator.pair_index,
-                                                    translator.output == TranslateOutput::Voice,
-                                                );
+                                                prefs.translate_pair = translator.pair_index;
+                                                prefs.translate_voice = translator.output == TranslateOutput::Voice;
+                                                settings::save_prefs(&cfg, &prefs);
                                             }
                                             TranslatePhase::Idle | TranslatePhase::Error => {
                                                 start_translate_turn(
@@ -439,6 +579,7 @@ async fn main() -> Result<()> {
                                                     &power,
                                                     batt_level,
                                                     true,
+                                                    prefs.haptics_enabled,
                                                     &mut translator,
                                                     &mut rt,
                                                     &mut fb,
@@ -466,8 +607,10 @@ async fn main() -> Result<()> {
                     e => e,
                 };
 
-                // Bubble Level
-                if matches!(view, ScreenView::Level(_)) && matches!(ev, InputEvent::BottomUp) {
+                // Bubble Level & Notice
+                if matches!(view, ScreenView::Level(_) | ScreenView::Notice { .. })
+                    && matches!(ev, InputEvent::BottomUp)
+                {
                     view = return_view(app_origin, face, &drawer);
                     dirty = true;
                     continue;
@@ -496,6 +639,7 @@ async fn main() -> Result<()> {
                                 &cfg,
                                 &power,
                                 batt_level,
+                                prefs.haptics_enabled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -523,12 +667,24 @@ async fn main() -> Result<()> {
                             }
                         }
                         InputEvent::TouchDown => {
-                            menu.tap(
-                                &mut cfg,
-                                translator.pair_index,
-                                translator.output == TranslateOutput::Voice,
-                                updates.clone(),
-                            );
+                            match menu.tap(&mut cfg, &mut prefs, updates.clone()) {
+                                ActionOutcome::PowerOff => {
+                                    let _ = fb.set_power(false);
+                                    graceful_poweroff();
+                                }
+                                ActionOutcome::Toggled => {
+                                    vibrate_ui_ms(18, prefs.haptics_enabled);
+                                    power = read_power_state();
+                                }
+                                ActionOutcome::Saved => {
+                                    vibrate_ui_ms(15, prefs.haptics_enabled);
+                                }
+                                ActionOutcome::Closed => {
+                                    vibrate_ui_ms(15, prefs.haptics_enabled);
+                                    leave = true;
+                                }
+                                ActionOutcome::None => {}
+                            }
                             volume = cfg.audio.speaker_volume;
                             fb.set_brightness(if power.docked && !dock_bright {
                                 cfg.display.dock_brightness
@@ -551,6 +707,7 @@ async fn main() -> Result<()> {
                                 &cfg,
                                 &power,
                                 batt_level,
+                                prefs.haptics_enabled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -569,7 +726,7 @@ async fn main() -> Result<()> {
                     view = if leave {
                         return_view(app_origin, face, &drawer)
                     } else {
-                        ScreenView::Settings(menu.lines(&cfg))
+                        ScreenView::Settings(menu.view(&cfg, &prefs, &power))
                     };
                     dirty = true;
                     continue;
@@ -584,6 +741,7 @@ async fn main() -> Result<()> {
                                 &power,
                                 batt_level,
                                 false,
+                                prefs.haptics_enabled,
                                 &mut translator,
                                 &mut rt,
                                 &mut fb,
@@ -596,6 +754,7 @@ async fn main() -> Result<()> {
                                 &cfg,
                                 &power,
                                 batt_level,
+                                prefs.haptics_enabled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -611,7 +770,7 @@ async fn main() -> Result<()> {
                     }
                     InputEvent::TopUp => {
                         if rt.ptt_mic.is_some() {
-                            stop_mic_for_reply(&mut rt, &mut translator, &mut view).await;
+                            stop_mic_for_reply(&mut rt, &mut translator, &mut view, prefs.haptics_enabled).await;
                             dirty = true;
                         }
                     }
@@ -684,19 +843,15 @@ async fn main() -> Result<()> {
                             ScreenView::Translate => match translator.phase {
                                 TranslatePhase::PickPair => {
                                     translator.cycle_pair(delta, cfg.translator.pairs.len());
-                                    settings::save_prefs(
-                                        &cfg,
-                                        translator.pair_index,
-                                        translator.output == TranslateOutput::Voice,
-                                    );
+                                    prefs.translate_pair = translator.pair_index;
+                                    prefs.translate_voice = translator.output == TranslateOutput::Voice;
+                                    settings::save_prefs(&cfg, &prefs);
                                 }
                                 TranslatePhase::Idle if translator.last_text.is_empty() => {
                                     translator.cycle_pair(delta, cfg.translator.pairs.len());
-                                    settings::save_prefs(
-                                        &cfg,
-                                        translator.pair_index,
-                                        translator.output == TranslateOutput::Voice,
-                                    );
+                                    prefs.translate_pair = translator.pair_index;
+                                    prefs.translate_voice = translator.output == TranslateOutput::Voice;
+                                    settings::save_prefs(&cfg, &prefs);
                                 }
                                 TranslatePhase::Speaking => {
                                     volume = (volume + if delta > 0 { 0.1 } else { -0.1 }).clamp(0.2, 1.5);
@@ -721,8 +876,19 @@ async fn main() -> Result<()> {
                             ScreenView::Ai { .. } => {
                                 volume = (volume + if delta > 0 { 0.1 } else { -0.1 }).clamp(0.2, 1.5);
                             }
-                            ScreenView::Quick { .. }
-                            | ScreenView::Level(_)
+                            ScreenView::Quick { focus, .. } => {
+                                let count = ui::shade::FOCUS_ORDER.len() as i32;
+                                let cur = focus.map(|i| i as i32).unwrap_or(-1);
+                                let next = if cur < 0 {
+                                    if delta > 0 { 0 } else { count - 1 }
+                                } else {
+                                    (cur + delta.signum()).rem_euclid(count)
+                                } as usize;
+                                quick_focus = Some(next);
+                                *focus = quick_focus;
+                            }
+                            ScreenView::Level(_)
+                            | ScreenView::Notice { .. }
                             | ScreenView::Settings(_)
                             | ScreenView::Timer(_)
                             | ScreenView::Shutdown => {}
@@ -1037,6 +1203,7 @@ async fn main() -> Result<()> {
                 let pair_badge = active_pair.badge();
                 let ctx = RenderContext {
                     power: &power,
+                    power_saver: prefs.power_saver.is_some(),
                     last_reply: &last_reply,
                     status_banner: effective_banner,
                     drawer_pair_badge: &pair_badge,
@@ -1048,6 +1215,27 @@ async fn main() -> Result<()> {
                 fb.present(pix, rot);
             }
         }
+    }
+}
+
+fn quick_view(
+    cfg: &Config,
+    power: &PowerState,
+    prefs: &settings::RuntimePrefs,
+    dock_bright: bool,
+    face: ClockFace,
+    focus: Option<usize>,
+) -> ScreenView {
+    ScreenView::Quick {
+        brightness: if power.docked && !dock_bright {
+            cfg.display.dock_brightness
+        } else {
+            cfg.display.wrist_brightness
+        },
+        reveal: ui::shade::HEIGHT,
+        face,
+        power_saver: prefs.power_saver.is_some(),
+        focus,
     }
 }
 
@@ -1064,9 +1252,10 @@ async fn stop_mic_for_reply(
     rt: &mut TurnRuntime,
     translator: &mut TranslatorState,
     view: &mut ScreenView,
+    haptics_enabled: bool,
 ) {
     if let Some(mic) = rt.ptt_mic.take() {
-        vibrate_ms(15);
+        vibrate_ui_ms(15, haptics_enabled);
         rt.ptt_mic_rx = None;
         rt.ptt_audio_tx = None; // drops sender -> triggers activityEnd or REST upload
         mic.stop().await;
@@ -1087,6 +1276,7 @@ async fn start_assistant_turn(
     cfg: &Config,
     power: &PowerState,
     batt_level: BatteryLevel,
+    haptics_enabled: bool,
     rt: &mut TurnRuntime,
     last_reply: &mut String,
     view: &mut ScreenView,
@@ -1105,7 +1295,7 @@ async fn start_assistant_turn(
     rt.abort_all().await;
 
     if !power.net_up() {
-        vibrate_ms(60);
+        vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         *last_reply = "OFFLINE (NO WI-FI/BT)".to_string();
         *view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
@@ -1114,7 +1304,7 @@ async fn start_assistant_turn(
     }
 
     if batt_level >= BatteryLevel::NoAi {
-        vibrate_ms(60);
+        vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         *last_reply = "LOW BATTERY, CHARGE TO TALK".to_string();
         *view = ScreenView::Ai { phase: AiPhase::Error, rms: 0.0, tick: 0 };
@@ -1122,7 +1312,7 @@ async fn start_assistant_turn(
         return;
     }
 
-    vibrate_ms(25);
+    vibrate_ui_ms(25, haptics_enabled);
     last_reply.clear();
     rt.turn_got_audio = false;
     fb.set_brightness(cfg.display.wrist_brightness);
@@ -1167,6 +1357,7 @@ async fn start_translate_turn(
     power: &PowerState,
     batt_level: BatteryLevel,
     tap_mode: bool,
+    haptics_enabled: bool,
     translator: &mut TranslatorState,
     rt: &mut TurnRuntime,
     fb: &mut Framebuffer,
@@ -1180,7 +1371,7 @@ async fn start_translate_turn(
     rt.abort_all().await;
 
     if !power.net_up() {
-        vibrate_ms(60);
+        vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         translator.error = "OFFLINE (NO WI-FI/BT)".to_string();
         translator.phase = TranslatePhase::Error;
@@ -1189,7 +1380,7 @@ async fn start_translate_turn(
     }
 
     if batt_level >= BatteryLevel::NoAi {
-        vibrate_ms(60);
+        vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         translator.error = "LOW BATTERY, CHARGE".to_string();
         translator.phase = TranslatePhase::Error;
@@ -1197,7 +1388,7 @@ async fn start_translate_turn(
         return;
     }
 
-    vibrate_ms(25);
+    vibrate_ui_ms(25, haptics_enabled);
     translator.last_text.clear();
     translator.scroll = 0;
     translator.error.clear();

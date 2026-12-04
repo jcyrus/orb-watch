@@ -52,7 +52,7 @@ impl AppId {
                 None => "Countdown".to_string(),
             },
             Self::Level => "Bubble level".to_string(),
-            Self::Settings => "Wi-Fi & display".to_string(),
+            Self::Settings => "Power & switches".to_string(),
         }
     }
 }
