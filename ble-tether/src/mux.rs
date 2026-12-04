@@ -8,6 +8,7 @@ use std::net::Ipv4Addr;
 
 pub const FRAME_HEADER_LEN: usize = 5;
 pub const MAX_PAYLOAD_LEN: usize = 1024;
+pub const TX_CHUNK_LEN: usize = 960;
 pub const INITIAL_TCP_WINDOW: u32 = 32_768;
 pub const WINDOW_REPLENISH_THRESHOLD: u32 = 8_192;
 

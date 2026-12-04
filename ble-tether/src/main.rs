@@ -103,6 +103,27 @@ fn read_docked() -> bool {
     read_flag("/sys/class/power_supply/ac/online") || read_flag("/sys/class/power_supply/usb/online")
 }
 
+fn debounced_ble_route_mode(
+    ble_connected: bool,
+    wifi_up: bool,
+    wifi_down_streak: &mut u8,
+) -> net::BleRouteMode {
+    if !ble_connected {
+        *wifi_down_streak = 0;
+        return net::BleRouteMode::Off;
+    }
+    if wifi_up {
+        *wifi_down_streak = 0;
+        return net::BleRouteMode::Backup;
+    }
+    *wifi_down_streak = wifi_down_streak.saturating_add(1);
+    if *wifi_down_streak >= 3 {
+        net::BleRouteMode::Primary
+    } else {
+        net::BleRouteMode::Backup
+    }
+}
+
 fn read_wifi_up() -> bool {
     let oper_up = fs::read_to_string("/sys/class/net/wlan0/operstate")
         .map(|s| s.trim() == "up")
@@ -155,8 +176,10 @@ async fn main() -> Result<()> {
     let (route_mode_tx, route_mode_rx) = tokio::sync::watch::channel(net::BleRouteMode::Off);
     let repair_flag = Arc::new(AtomicBool::new(false));
     let repair_notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let shutdown_notify = Arc::new(tokio::sync::Notify::new());
 
-    // Spawn SIGUSR1 listener for re-pairing from orb-watch Settings
+    // Spawn SIGUSR1 (re-pair) and SIGTERM/SIGINT (clean shutdown) listeners
     #[cfg(unix)]
     {
         let repair_sig = repair_flag.clone();
@@ -171,11 +194,39 @@ async fn main() -> Result<()> {
                 }
             }
         });
+
+        let shutdown_term = shutdown_flag.clone();
+        let shutdown_notify_term = shutdown_notify.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                if sig.recv().await.is_some() {
+                    shutdown_term.store(true, Ordering::SeqCst);
+                    shutdown_notify_term.notify_waiters();
+                }
+            }
+        });
+
+        let shutdown_int = shutdown_flag.clone();
+        let shutdown_notify_int = shutdown_notify.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            {
+                if sig.recv().await.is_some() {
+                    shutdown_int.store(true, Ordering::SeqCst);
+                    shutdown_notify_int.notify_waiters();
+                }
+            }
+        });
     }
 
     // Spawn dedicated single-threaded LocalSet runtime for !Send trouble-host stack
     let bond_path = cfg.bond_file.clone();
     let repair_notify_ble = repair_notify.clone();
+    let shutdown_flag_ble = shutdown_flag.clone();
+    let shutdown_notify_ble = shutdown_notify.clone();
     let ble_thread = std::thread::Builder::new()
         .name("orb-ble-host".into())
         .spawn(move || -> Result<()> {
@@ -193,6 +244,8 @@ async fn main() -> Result<()> {
                     telemetry_tx,
                     repair_flag,
                     repair_notify_ble,
+                    shutdown_flag_ble,
+                    shutdown_notify_ble,
                 )
                 .await
             })
@@ -217,15 +270,27 @@ async fn main() -> Result<()> {
     // Status writer + Wi-Fi scan pause coordinator
     let status_file = cfg.status_file.clone();
     let mut wifi_policy = WifiPausePolicy::new();
+    let mut wifi_down_streak: u8 = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         tokio::select! {
+            _ = shutdown_notify.notified() => {
+                log::info!("SIGTERM/SIGINT received: clearing tun0 routes and exiting");
+                let _ = route_mode_tx.send(net::BleRouteMode::Off);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let _ = fs::remove_file(&status_file);
+                return Ok(());
+            }
             _ = tick.tick() => {
                 let _ = battery_tx.send(read_battery_pct());
                 let tel = telemetry_rx.borrow().clone();
                 let wifi_up = read_wifi_up();
-                let _ = route_mode_tx.send(net::desired_ble_route_mode(tel.connected, wifi_up));
+                let _ = route_mode_tx.send(debounced_ble_route_mode(
+                    tel.connected,
+                    wifi_up,
+                    &mut wifi_down_streak,
+                ));
                 let action = wifi_policy.update(tel.connected, read_docked(), wifi_up, Instant::now());
                 apply_wpa_action(action);
                 write_status(&status_file, &tel, wifi_policy.is_paused());
@@ -236,7 +301,11 @@ async fn main() -> Result<()> {
             Ok(()) = telemetry_rx.changed() => {
                 let tel = telemetry_rx.borrow().clone();
                 let wifi_up = read_wifi_up();
-                let _ = route_mode_tx.send(net::desired_ble_route_mode(tel.connected, wifi_up));
+                let _ = route_mode_tx.send(debounced_ble_route_mode(
+                    tel.connected,
+                    wifi_up,
+                    &mut wifi_down_streak,
+                ));
                 let action = wifi_policy.update(tel.connected, read_docked(), wifi_up, Instant::now());
                 apply_wpa_action(action);
                 write_status(&status_file, &tel, wifi_policy.is_paused());
@@ -260,4 +329,52 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_mode_debounces_three_wifi_down_ticks_before_primary() {
+        let mut streak = 0u8;
+        assert_eq!(
+            debounced_ble_route_mode(true, true, &mut streak),
+            net::BleRouteMode::Backup
+        );
+        assert_eq!(streak, 0);
+
+        assert_eq!(
+            debounced_ble_route_mode(true, false, &mut streak),
+            net::BleRouteMode::Backup
+        );
+        assert_eq!(streak, 1);
+
+        assert_eq!(
+            debounced_ble_route_mode(true, false, &mut streak),
+            net::BleRouteMode::Backup
+        );
+        assert_eq!(streak, 2);
+
+        assert_eq!(
+            debounced_ble_route_mode(true, false, &mut streak),
+            net::BleRouteMode::Primary
+        );
+        assert_eq!(streak, 3);
+
+        // Wi-Fi recovery switches immediately back to Backup
+        assert_eq!(
+            debounced_ble_route_mode(true, true, &mut streak),
+            net::BleRouteMode::Backup
+        );
+        assert_eq!(streak, 0);
+
+        // BLE disconnect resets streak and switches immediately Off
+        streak = 3;
+        assert_eq!(
+            debounced_ble_route_mode(false, false, &mut streak),
+            net::BleRouteMode::Off
+        );
+        assert_eq!(streak, 0);
+    }
 }

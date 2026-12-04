@@ -62,6 +62,9 @@ final class BLECentralBridge: NSObject, ObservableObject {
     private var router: MuxRouter!
     private var pingTimer: DispatchSourceTimer?
     private var pingSeq: UInt64 = 0
+    private var l2capRetryCount = 0
+    private var reconnectScanWorkItem: DispatchWorkItem?
+    private var isFallbackScanning = false
 
     override init() {
         super.init()
@@ -113,6 +116,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
     func stopScan() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            self.cancelReconnectFallback()
             self.centralManager.stopScan()
             DispatchQueue.main.async {
                 self.isScanning = false
@@ -126,6 +130,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
     func pair(watchId: UUID) {
         bleQueue.async { [weak self] in
             guard let self, let peripheral = self.discoveredPeripherals[watchId] else { return }
+            self.cancelReconnectFallback()
             self.centralManager.stopScan()
             DispatchQueue.main.async { self.isScanning = false }
             let name = peripheral.name ?? "orb-watch"
@@ -139,10 +144,36 @@ final class BLECentralBridge: NSObject, ObservableObject {
     func reconnect() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            guard self.centralManager.state == .poweredOn else {
+                self.appendLog("Bluetooth not powered on yet")
+                return
+            }
+            self.cancelReconnectFallback()
             if let p = self.targetPeripheral {
-                self.connectPeripheral(p)
+                if p.state == .connected {
+                    self.closeL2CAP()
+                    self.l2capRetryCount = 0
+                    self.appendLog("Re-discovering GATT services on connected watch")
+                    DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+                    p.delegate = self
+                    p.discoverServices([self.serviceUUID])
+                } else {
+                    self.appendLog("Resetting pending BLE connect -> \(p.name ?? p.identifier.uuidString)")
+                    self.centralManager.cancelPeripheralConnection(p)
+                    self.connectPeripheral(p)
+                    self.startReconnectScanFallback()
+                }
             } else {
                 self.restorePairedOrWait()
+                if self.targetPeripheral == nil,
+                   let connected = self.centralManager.retrieveConnectedPeripherals(withServices: [self.serviceUUID]).first
+                {
+                    self.connectPeripheral(connected)
+                } else if self.targetPeripheral?.state != .connected,
+                          UserDefaults.standard.string(forKey: self.pairedIdKey) != nil
+                {
+                    self.startReconnectScanFallback()
+                }
             }
         }
     }
@@ -150,6 +181,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
     func forgetWatch() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            self.cancelReconnectFallback()
             self.centralManager.stopScan()
             self.closeL2CAP()
             if let p = self.targetPeripheral {
@@ -167,6 +199,42 @@ final class BLECentralBridge: NSObject, ObservableObject {
         }
     }
 
+    private func cancelReconnectFallback() {
+        reconnectScanWorkItem?.cancel()
+        reconnectScanWorkItem = nil
+        if isFallbackScanning {
+            isFallbackScanning = false
+            centralManager.stopScan()
+            DispatchQueue.main.async { self.isScanning = false }
+        }
+    }
+
+    private func startReconnectScanFallback() {
+        reconnectScanWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.centralManager.state == .poweredOn,
+                  self.targetPeripheral?.state != .connected
+            else { return }
+            self.isFallbackScanning = true
+            self.appendLog("Fallback scan for orb-watch...")
+            DispatchQueue.main.async { self.isScanning = true }
+            self.centralManager.scanForPeripherals(
+                withServices: [self.serviceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            )
+            self.bleQueue.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                guard let self, self.isFallbackScanning else { return }
+                self.isFallbackScanning = false
+                self.centralManager.stopScan()
+                DispatchQueue.main.async { self.isScanning = false }
+                self.appendLog("Fallback scan finished (still waiting)")
+            }
+        }
+        reconnectScanWorkItem = work
+        bleQueue.asyncAfter(deadline: .now() + 4.0, execute: work)
+    }
+
     private func restorePairedOrWait() {
         guard centralManager.state == .poweredOn else { return }
         if let p = targetPeripheral {
@@ -176,6 +244,10 @@ final class BLECentralBridge: NSObject, ObservableObject {
             } else {
                 connectPeripheral(p)
             }
+            return
+        }
+        if let connected = centralManager.retrieveConnectedPeripherals(withServices: [serviceUUID]).first {
+            connectPeripheral(connected)
             return
         }
         guard let saved = UserDefaults.standard.string(forKey: pairedIdKey),
@@ -325,9 +397,21 @@ extension BLECentralBridge: CBCentralManagerDelegate {
                 self.discovered.append(item)
             }
         }
+        if isFallbackScanning {
+            let savedId = UserDefaults.standard.string(forKey: pairedIdKey)
+            let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
+            if peripheral.identifier.uuidString == savedId || localName == "orb-watch" {
+                cancelReconnectFallback()
+                UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: pairedIdKey)
+                appendLog("Fallback scan matched \(name)")
+                connectPeripheral(peripheral)
+            }
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        cancelReconnectFallback()
+        l2capRetryCount = 0
         appendLog("Connected to \(peripheral.name ?? "orb-watch")")
         DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
         psmChar = nil
@@ -396,6 +480,12 @@ extension BLECentralBridge: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error {
             appendLog("Char update error (\(characteristic.uuid)): \(error.localizedDescription)")
+            if characteristic.uuid == psmCharUUID {
+                psm = MuxConstants.defaultSpsm
+                bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.openL2CAPIfReady()
+                }
+            }
             return
         }
         guard let value = characteristic.value else { return }
@@ -412,9 +502,23 @@ extension BLECentralBridge: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didOpen channel: CBL2CAPChannel?, error: Error?) {
         if let error {
             appendLog("openL2CAPChannel failed: \(error.localizedDescription)")
+            if peripheral.state == .connected {
+                if l2capRetryCount < 3 {
+                    l2capRetryCount += 1
+                    appendLog("Retrying L2CAP open (\(l2capRetryCount)/3)...")
+                    bleQueue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        self?.openL2CAPIfReady()
+                    }
+                } else {
+                    appendLog("L2CAP open failed 3x; cycling BLE connection")
+                    l2capRetryCount = 0
+                    centralManager.cancelPeripheralConnection(peripheral)
+                }
+            }
             return
         }
         guard let channel else { return }
+        l2capRetryCount = 0
         l2capChannel = channel
         decoder.reset()
         let pump = L2CAPStreamPump(
@@ -438,6 +542,10 @@ extension BLECentralBridge: CBPeripheralDelegate {
                     self.closeL2CAP()
                     if self.targetPeripheral?.state == .connected {
                         DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+                        self.appendLog("Scheduling L2CAP reopen...")
+                        self.bleQueue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            self?.openL2CAPIfReady()
+                        }
                     }
                 }
             }
@@ -553,7 +661,7 @@ private final class L2CAPStreamPump: NSObject, StreamDelegate {
         writeLock.lock()
         defer { writeLock.unlock() }
         while !writeQueue.isEmpty && channel.outputStream.hasSpaceAvailable {
-            let chunk = writeQueue.prefix(1024)
+            let chunk = writeQueue.prefix(960)
             let written = chunk.withUnsafeBytes { raw -> Int in
                 guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
                 return channel.outputStream.write(ptr, maxLength: chunk.count)

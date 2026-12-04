@@ -2,7 +2,7 @@
 
 use crate::mux::{
     parse_ping_pong, parse_tcp_open_ack, parse_tcp_window, parse_udp_payload, FlowWindow, Frame,
-    FrameKind, INITIAL_TCP_WINDOW, MAX_PAYLOAD_LEN,
+    FrameKind, INITIAL_TCP_WINDOW, MAX_PAYLOAD_LEN, TX_CHUNK_LEN,
 };
 use anyhow::{bail, Result};
 #[cfg(target_os = "linux")]
@@ -575,6 +575,16 @@ impl NetEngine {
 
     /// Drives `smoltcp` timers, drains socket buffers into mux frames, and collects packets for `tun0`.
     pub fn poll(&mut self, out_frames: &mut Vec<Frame>, tun_tx_packets: &mut Vec<Vec<u8>>) {
+        self.poll_with_backpressure(out_frames, tun_tx_packets, true);
+    }
+
+    /// Same as [`Self::poll`], but pauses emitting `TCP_DATA` chunks when the BLE outbound queue is backed up.
+    pub fn poll_with_backpressure(
+        &mut self,
+        out_frames: &mut Vec<Frame>,
+        tun_tx_packets: &mut Vec<Vec<u8>>,
+        can_emit_tx_data: bool,
+    ) {
         let now = self.smol_now();
         self.iface.poll(now, &mut self.dev, &mut self.sockets);
 
@@ -613,13 +623,13 @@ impl NetEngine {
                 });
             }
 
-            // 3. Emit TCP_DATA frames within peer flow credit
-            if entry.remote_open {
+            // 3. Emit TCP_DATA frames within peer flow credit when BLE queue has headroom
+            if entry.remote_open && can_emit_tx_data {
                 while !entry.pending_tx_to_ble.is_empty() {
                     let chunk_len = entry
                         .pending_tx_to_ble
                         .len()
-                        .min(MAX_PAYLOAD_LEN)
+                        .min(TX_CHUNK_LEN)
                         .min(entry.window.peer_credit as usize);
                     if chunk_len == 0 {
                         break;
@@ -998,10 +1008,14 @@ pub async fn run_net_loop(
     let mut engine = NetEngine::new();
     let mut pkt_buf = [0u8; 2048];
     let mut out_frames = Vec::new();
+    let mut pending_ble_out: VecDeque<Frame> = VecDeque::new();
     let mut tun_tx = Vec::new();
 
     loop {
-        let delay = engine.next_poll_delay();
+        let mut delay = engine.next_poll_delay();
+        if !pending_ble_out.is_empty() {
+            delay = delay.min(Duration::from_millis(5));
+        }
         tokio::select! {
             res = tun.read_packet(&mut pkt_buf) => {
                 let n = res?;
@@ -1014,6 +1028,7 @@ pub async fn run_net_loop(
             Some(connected) = ble_reset_rx.recv() => {
                 if !connected {
                     engine.reset_all_streams();
+                    pending_ble_out.clear();
                 }
             }
             Ok(()) = route_mode_rx.changed() => {
@@ -1022,16 +1037,26 @@ pub async fn run_net_loop(
             _ = tokio::time::sleep(delay) => {}
         }
 
-        engine.poll(&mut out_frames, &mut tun_tx);
+        let can_emit_tx_data = pending_ble_out.len() < 64;
+        engine.poll_with_backpressure(&mut out_frames, &mut tun_tx, can_emit_tx_data);
 
         for pkt in tun_tx.drain(..) {
             if let Err(e) = tun.write_packet(&pkt).await {
                 log::warn!("tun0 write failed: {e}");
             }
         }
-        for frame in out_frames.drain(..) {
-            if to_ble_tx.try_send(frame).is_err() {
-                log::warn!("BLE outbound queue full; dropping frame");
+        pending_ble_out.extend(out_frames.drain(..));
+        while let Some(frame) = pending_ble_out.pop_front() {
+            match to_ble_tx.try_send(frame) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    pending_ble_out.push_front(returned);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    pending_ble_out.clear();
+                    break;
+                }
             }
         }
     }
@@ -1176,5 +1201,51 @@ nameserver ::1
             parse_resolv_conf_ipv4_nameservers(raw),
             vec![Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(1, 1, 1, 1)]
         );
+    }
+
+    #[test]
+    fn poll_with_backpressure_holds_tcp_data_without_loss() {
+        let mut engine = NetEngine::new();
+        let tuple = TcpTuple {
+            src_ip: TUN_LOCAL_IP,
+            src_port: 50000,
+            dst_ip: Ipv4Addr::new(1, 1, 1, 1),
+            dst_port: 443,
+        };
+        let mut sock = tcp::Socket::new(
+            TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+            TcpSocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
+        );
+        sock.set_nagle_enabled(false);
+        let handle = engine.sockets.add(sock);
+        let mut pending_tx = VecDeque::new();
+        let expected: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+        pending_tx.extend(expected.iter().copied());
+        engine.tcp_streams.insert(
+            7,
+            TcpStreamEntry {
+                handle,
+                tuple,
+                remote_open: true,
+                remote_fin_sent: false,
+                local_fin_sent: false,
+                pending_tx_to_ble: pending_tx,
+                pending_rx_from_ble: VecDeque::new(),
+                window: FlowWindow::new(INITIAL_TCP_WINDOW),
+            },
+        );
+
+        let mut out = Vec::new();
+        let mut tun_tx = Vec::new();
+        engine.poll_with_backpressure(&mut out, &mut tun_tx, false);
+        assert!(out.is_empty(), "TCP_DATA should stay queued while backpressured");
+
+        engine.poll_with_backpressure(&mut out, &mut tun_tx, true);
+        let delivered: Vec<u8> = out
+            .into_iter()
+            .filter(|f| f.kind == FrameKind::TcpData && f.stream_id == 7)
+            .flat_map(|f| f.payload)
+            .collect();
+        assert_eq!(delivered, expected);
     }
 }

@@ -73,41 +73,47 @@ fi
 ip link set lo up
 echo 1 > /proc/sys/net/ipv4/conf/all/ignore_routes_with_linkdown 2>/dev/null || true
 echo 1 > /proc/sys/net/ipv4/conf/default/ignore_routes_with_linkdown 2>/dev/null || true
-for i in $(seq 1 20); do
-    [ -d /sys/class/net/wlan0 ] && break
-    sleep 1
-done
-
-IFUP_RC=99
-MAC="none"
-SCAN_N=0
-if [ -d /sys/class/net/wlan0 ]; then
-    ip link set wlan0 up >/tmp/ifup.log 2>&1
-    IFUP_RC=$?
-    echo 1 > /proc/sys/net/ipv4/conf/wlan0/ignore_routes_with_linkdown 2>/dev/null || true
-    MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || echo none)
-    SCAN_N=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS ' || true)
-    mkdir -p /etc/wpa_supplicant
-    if [ ! -e /etc/wpa_supplicant/wpa_supplicant.conf ]; then
-        (umask 077; printf "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n" > /etc/wpa_supplicant/wpa_supplicant.conf)
-    fi
-    chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
-    if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
-        wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
-            >/tmp/wpa.log 2>&1 &
-        (
-            for i in $(seq 1 20); do
-                [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && break
-                sleep 1
-            done
-            exec udhcpc -p /run/orb-dhcp.pid -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1
-        ) &
-        ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "IFUP RC=$IFUP_RC" "MAC $MAC" "SCAN: $SCAN_N APS" "Y:WPA: CONNECTING..."
-    else
-        ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WPA CONF"
-    fi
+if [ -f /etc/orb-watch/wifi-disabled ]; then
+    log "Wi-Fi disabled by user preference; skipping wlan0 bring-up"
+    touch /run/boot-ok
+    echo off > /proc/r800_deadman 2>/dev/null || true
 else
-    ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WLAN0 DEVICE"
+    for i in $(seq 1 20); do
+        [ -d /sys/class/net/wlan0 ] && break
+        sleep 1
+    done
+
+    IFUP_RC=99
+    MAC="none"
+    SCAN_N=0
+    if [ -d /sys/class/net/wlan0 ]; then
+        ip link set wlan0 up >/tmp/ifup.log 2>&1
+        IFUP_RC=$?
+        echo 1 > /proc/sys/net/ipv4/conf/wlan0/ignore_routes_with_linkdown 2>/dev/null || true
+        MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null || echo none)
+        SCAN_N=$(iw dev wlan0 scan 2>/tmp/scan.err | grep -c '^BSS ' || true)
+        mkdir -p /etc/wpa_supplicant
+        if [ ! -e /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+            (umask 077; printf "ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n" > /etc/wpa_supplicant/wpa_supplicant.conf)
+        fi
+        chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
+        if [ -f /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+            wpa_supplicant -i wlan0 -D nl80211 -c /etc/wpa_supplicant/wpa_supplicant.conf \
+                >/tmp/wpa.log 2>&1 &
+            (
+                for i in $(seq 1 20); do
+                    [ "$(cat /sys/class/net/wlan0/carrier 2>/dev/null)" = "1" ] && break
+                    sleep 1
+                done
+                exec udhcpc -p /run/orb-dhcp.pid -i wlan0 -b -t 15 -T 2 -x hostname:orb-watch >/tmp/dhcp.log 2>&1
+            ) &
+            ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "IFUP RC=$IFUP_RC" "MAC $MAC" "SCAN: $SCAN_N APS" "Y:WPA: CONNECTING..."
+        else
+            ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WPA CONF"
+        fi
+    else
+        ui_msg "C:ORB-WATCH ALPINE" "$FW_LINE" "R:NO WLAN0 DEVICE"
+    fi
 fi
 
 # ---- SSH (Dropbear, key-only auth) ----
@@ -116,6 +122,7 @@ dropbear -R -s -E -p 22 >/tmp/dropbear.log 2>&1 &
 log "dropbear SSH started on :22"
 
 # Wait briefly for IP, then sync NTP time (required for TLS & minimalist clock) and disarm deadman
+if [ ! -f /etc/orb-watch/wifi-disabled ]; then
 (
     for i in $(seq 1 40); do
         if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
@@ -153,12 +160,19 @@ log "dropbear SSH started on :22"
     DHD_ERR=$(dmesg 2>/dev/null | grep -Ei 'bcmdhd|dhd_|dongle|fw_path' | grep -Ei 'fail|err|timeout|not found' | tail -n 1 | cut -c 1-22)
     ui_msg "R:WIFI TIMEOUT" "$FW_LINE" "IFUP=$IFUP_RC SCAN=$SCAN_N" "Y:MAC $MAC" "Y:WPA=$WPA_ST" "R:${WPA_ERR:-NO WPA ERR}" "R:${DHD_ERR:-NO DHD ERR}"
 ) &
+fi
 
 # ---- orb-ble-tether daemon (userspace BLE L2CAP CoC + tun0 supervisor loop) ----
 mkdir -p /etc/orb-ble /run/orb-ble
 (
     while :; do
-        if [ -x /usr/local/bin/orb-ble-tether ]; then
+        if [ -f /etc/orb-ble/disabled ]; then
+            for r in /sys/class/rfkill/rfkill*; do
+                [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ] && echo 0 > "$r/state" 2>/dev/null || true
+            done
+            rm -f /run/orb-ble/status.json
+            sleep 5
+        elif [ -x /usr/local/bin/orb-ble-tether ]; then
             if [ -f /tmp/orb-ble-tether.log ] && [ "$(wc -c < /tmp/orb-ble-tether.log 2>/dev/null || echo 0)" -gt 262144 ]; then
                 tail -c 65536 /tmp/orb-ble-tether.log > /tmp/orb-ble-tether.log.tmp && mv /tmp/orb-ble-tether.log.tmp /tmp/orb-ble-tether.log
             fi

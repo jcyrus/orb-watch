@@ -22,6 +22,38 @@ const ITEMS: [&str; 5] = [
     "Volume",
 ];
 const PREF: &str = "/etc/orb-watch.preferences";
+pub const BLE_DISABLED_FLAG: &str = "/etc/orb-ble/disabled";
+
+pub fn ble_is_enabled() -> bool {
+    !std::path::Path::new(BLE_DISABLED_FLAG).exists()
+}
+
+fn set_ble_enabled(enable: bool) -> bool {
+    if !enable {
+        if fs::create_dir_all("/etc/orb-ble").is_err()
+            || fs::write(BLE_DISABLED_FLAG, b"1\n").is_err()
+        {
+            return false;
+        }
+        let _ = std::process::Command::new("killall")
+            .arg("orb-ble-tether")
+            .status();
+        if let Ok(entries) = fs::read_dir("/sys/class/rfkill") {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                let ty = fs::read_to_string(dir.join("type")).unwrap_or_default();
+                if ty.trim() == "bluetooth" {
+                    let _ = fs::write(dir.join("state"), b"0\n");
+                }
+            }
+        }
+        let _ = fs::remove_file(BLE_STATUS_PATH);
+        true
+    } else {
+        fs::remove_file(BLE_DISABLED_FLAG).is_ok()
+            || !std::path::Path::new(BLE_DISABLED_FLAG).exists()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct SavedPrefs {
@@ -119,6 +151,7 @@ impl TimerPicker {
 
 enum Page {
     Home,
+    WifiMenu,
     Bluetooth,
     Edit,
     Networks,
@@ -161,7 +194,11 @@ impl Menu {
     pub fn shortcut(&mut self, item: usize, c: &Config) {
         self.close();
         self.item = item.min(ITEMS.len() - 1);
-        if self.item == 1 {
+        if self.item == 0 {
+            self.cursor = 0;
+            self.page = Page::WifiMenu;
+        } else if self.item == 1 {
+            self.cursor = 0;
             self.page = Page::Bluetooth;
         } else {
             self.value = self.current(c);
@@ -193,6 +230,9 @@ impl Menu {
             Page::Home => {
                 self.item = (self.item as i32 + step).rem_euclid(ITEMS.len() as i32) as usize
             }
+            Page::WifiMenu | Page::Bluetooth => {
+                self.cursor = (self.cursor as i32 + step).rem_euclid(2) as usize;
+            }
             Page::Networks | Page::Password => {
                 let len = if matches!(self.page, Page::Password) {
                     97
@@ -216,15 +256,18 @@ impl Menu {
         None
     }
     fn ble_status_label() -> &'static str {
+        if !ble_is_enabled() {
+            return "Off";
+        }
         let (connected, bonded) = read_ble_status(BLE_STATUS_PATH);
         if connected {
             "Tethered"
         } else if bonded {
-            "Waiting (Bonded)"
+            "Waiting"
         } else if std::path::Path::new(BLE_STATUS_PATH).exists() {
             "Advertising"
         } else {
-            "Off"
+            "Starting"
         }
     }
     pub fn lines(&self, c: &Config) -> [String; 3] {
@@ -238,16 +281,32 @@ impl Menu {
                 "Settings".into(),
                 ITEMS[self.item].into(),
                 match self.item {
-                    0 => "Networks".into(),
+                    0 => if wifi::is_enabled() { "On" } else { "Off" }.into(),
                     1 => Self::ble_status_label().into(),
                     _ => val(self.current(c)),
                 },
             ],
-            Page::Bluetooth => [
-                "Bluetooth".into(),
-                Self::ble_status_label().into(),
-                "Tap to re-pair".into(),
-            ],
+            Page::WifiMenu => match self.cursor {
+                0 => [
+                    "Wi-Fi".into(),
+                    if wifi::is_enabled() { "On" } else { "Off" }.into(),
+                    "Tap to toggle".into(),
+                ],
+                _ => ["Wi-Fi".into(), "Networks".into(), "Tap to browse".into()],
+            },
+            Page::Bluetooth => match self.cursor {
+                0 => [
+                    "Bluetooth".into(),
+                    Self::ble_status_label().into(),
+                    if ble_is_enabled() {
+                        "Tap to turn off"
+                    } else {
+                        "Tap to turn on"
+                    }
+                    .into(),
+                ],
+                _ => ["Bluetooth".into(), "Re-pair".into(), "Tap to clear bond".into()],
+            },
             Page::Edit => [
                 ITEMS[self.item].into(),
                 val(self.value),
@@ -289,24 +348,67 @@ impl Menu {
         tx: mpsc::UnboundedSender<Update>,
     ) {
         match self.page {
+            Page::Home if self.item == 0 => {
+                self.cursor = 0;
+                self.page = Page::WifiMenu;
+            }
             Page::Home if self.item == 1 => {
+                self.cursor = 0;
                 self.page = Page::Bluetooth;
             }
             Page::Home if self.item > 1 => {
                 self.value = self.current(c);
                 self.page = Page::Edit;
             }
-            Page::Bluetooth => {
-                let ok = std::process::Command::new("killall")
-                    .args(["-USR1", "orb-ble-tether"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                self.note = if ok {
-                    "Re-pair mode".into()
-                } else {
-                    "BT daemon offline".into()
+            Page::WifiMenu if self.cursor == 0 => {
+                let target = !wifi::is_enabled();
+                self.note = match wifi::set_enabled(target) {
+                    Ok(()) => {
+                        if target {
+                            "Wi-Fi enabled".into()
+                        } else {
+                            "Wi-Fi disabled".into()
+                        }
+                    }
+                    Err(_) => "Wi-Fi toggle failed".into(),
                 };
+                self.page = Page::Message;
+            }
+            Page::WifiMenu => {
+                self.page = Page::Busy;
+                self.note = "Loading networks".into();
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(Update::List(wifi::list(false)));
+                });
+            }
+            Page::Bluetooth if self.cursor == 0 => {
+                let target = !ble_is_enabled();
+                self.note = if set_ble_enabled(target) {
+                    if target {
+                        "Bluetooth enabled".into()
+                    } else {
+                        "Bluetooth off".into()
+                    }
+                } else {
+                    "BT toggle failed".into()
+                };
+                self.page = Page::Message;
+            }
+            Page::Bluetooth => {
+                if !ble_is_enabled() {
+                    self.note = "Bluetooth is off".into();
+                } else {
+                    let ok = std::process::Command::new("killall")
+                        .args(["-USR1", "orb-ble-tether"])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    self.note = if ok {
+                        "Re-pair mode".into()
+                    } else {
+                        "BT daemon offline".into()
+                    };
+                }
                 self.page = Page::Message;
             }
             Page::Edit => {
@@ -324,14 +426,11 @@ impl Menu {
                     self.page = Page::Message
                 }
             }
-            Page::Home | Page::Networks
-                if matches!(self.page, Page::Home) || self.cursor == self.networks.len() =>
-            {
-                let scan = matches!(self.page, Page::Networks);
+            Page::Networks if self.cursor == self.networks.len() => {
                 self.page = Page::Busy;
                 self.note = "Loading networks".into();
                 tokio::task::spawn_blocking(move || {
-                    let _ = tx.send(Update::List(wifi::list(scan)));
+                    let _ = tx.send(Update::List(wifi::list(true)));
                 });
             }
             Page::Networks => {
@@ -455,5 +554,32 @@ mod tests {
         assert_eq!(tp.lines(t)[2], "Tap to cancel");
         tp.tap(&mut t);
         assert!(t.is_none());
+    }
+
+    #[test]
+    fn wifi_and_bluetooth_submenus_navigate_cleanly() {
+        let mut menu = Menu::default();
+        let mut cfg = Config::default();
+        let (tx, _) = mpsc::unbounded_channel();
+
+        // Tap item 0 (Wi-Fi) -> enters WifiMenu (Toggle / Networks)
+        menu.tap(&mut cfg, 0, true, tx.clone());
+        assert_eq!(menu.lines(&cfg)[0], "Wi-Fi");
+        assert_eq!(menu.lines(&cfg)[2], "Tap to toggle");
+        menu.turn(1);
+        assert_eq!(menu.lines(&cfg)[1], "Networks");
+        menu.turn(1);
+        assert_eq!(menu.lines(&cfg)[2], "Tap to toggle");
+        assert!(!menu.back());
+
+        // Turn to item 1 (Bluetooth) -> enters Bluetooth submenu (Toggle / Re-pair)
+        menu.turn(1);
+        menu.tap(&mut cfg, 0, true, tx);
+        assert_eq!(menu.lines(&cfg)[0], "Bluetooth");
+        menu.turn(1);
+        assert_eq!(menu.lines(&cfg)[1], "Re-pair");
+        menu.turn(-1);
+        assert_ne!(menu.lines(&cfg)[1], "Re-pair");
+        assert!(!menu.back());
     }
 }

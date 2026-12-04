@@ -102,6 +102,10 @@ pub fn apply_wpa_action(action: WifiPauseAction) {
             }
         }
         WifiPauseAction::ResumeScanning => {
+            if std::path::Path::new("/etc/orb-watch/wifi-disabled").exists() {
+                log::info!("skipping wpa_supplicant resume (Wi-Fi manually disabled)");
+                return;
+            }
             if let Err(e) = send_wpa_cmd("ENABLE_NETWORK all").and_then(|_| send_wpa_cmd("REASSOCIATE")) {
                 log::warn!("failed to resume wpa_supplicant scanning: {e}");
             } else {

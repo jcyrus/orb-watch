@@ -245,7 +245,7 @@ final class MuxRouter {
 
     private func drainToWatch(_ stream: TcpStream) {
         while !stream.pendingToWatch.isEmpty && stream.peerCredit > 0 {
-            let chunkLen = min(stream.pendingToWatch.count, MuxConstants.maxPayloadLen, Int(stream.peerCredit))
+            let chunkLen = min(stream.pendingToWatch.count, 960, Int(stream.peerCredit))
             let chunk = stream.pendingToWatch.prefix(chunkLen)
             stream.pendingToWatch.removeFirst(chunkLen)
             stream.peerCredit -= UInt32(chunkLen)

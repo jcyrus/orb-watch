@@ -2,9 +2,108 @@ use anyhow::{anyhow, ensure, Result};
 use std::{
     fs,
     os::unix::net::UnixDatagram,
+    path::Path,
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
+
+pub const WIFI_DISABLED_FLAG: &str = "/etc/orb-watch/wifi-disabled";
+
+pub fn is_enabled() -> bool {
+    !Path::new(WIFI_DISABLED_FLAG).exists()
+}
+
+pub fn set_enabled(enable: bool) -> Result<()> {
+    if !enable {
+        fs::create_dir_all("/etc/orb-watch")?;
+        fs::write(WIFI_DISABLED_FLAG, b"1\n")?;
+        if let Ok(c) = Control::open() {
+            let _ = c.cmd("DISABLE_NETWORK all");
+        }
+        let _ = Command::new("ip")
+            .args(["link", "set", "wlan0", "down"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return Ok(());
+    }
+
+    let _ = fs::remove_file(WIFI_DISABLED_FLAG);
+    let _ = Command::new("ip")
+        .args(["link", "set", "wlan0", "up"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if !Path::new("/var/run/wpa_supplicant/wlan0").exists()
+        && Path::new("/etc/wpa_supplicant/wpa_supplicant.conf").exists()
+    {
+        let _ = Command::new("wpa_supplicant")
+            .args([
+                "-B",
+                "-i",
+                "wlan0",
+                "-D",
+                "nl80211",
+                "-c",
+                "/etc/wpa_supplicant/wpa_supplicant.conf",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    if let Ok(c) = Control::open() {
+        let _ = c.cmd("ENABLE_NETWORK all");
+        let _ = c.cmd("REASSOCIATE");
+    }
+
+    let dhcp_pid = fs::read_to_string("/run/orb-dhcp.pid")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid > 1 && Path::new(&format!("/proc/{pid}")).exists());
+    if let Some(pid) = dhcp_pid {
+        std::thread::spawn(move || {
+            for _ in 0..24 {
+                if fs::read_to_string("/sys/class/net/wlan0/carrier")
+                    .map(|s| s.trim() == "1")
+                    .unwrap_or(false)
+                {
+                    let _ = Command::new("kill")
+                        .args(["-USR1", &pid.to_string()])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+    } else {
+        let _ = Command::new("udhcpc")
+            .args([
+                "-p",
+                "/run/orb-dhcp.pid",
+                "-i",
+                "wlan0",
+                "-b",
+                "-t",
+                "15",
+                "-T",
+                "2",
+                "-x",
+                "hostname:orb-watch",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    Ok(())
+}
 
 pub struct Control {
     socket: UnixDatagram,
@@ -49,6 +148,10 @@ pub struct Network {
     pub security: &'static str,
 }
 pub fn list(scan: bool) -> Result<Vec<Network>> {
+    if !is_enabled() {
+        set_enabled(true)?;
+        std::thread::sleep(Duration::from_millis(600));
+    }
     let c = Control::open()?;
     let mut items = Vec::new();
     for line in c.cmd("LIST_NETWORKS")?.lines().skip(1) {

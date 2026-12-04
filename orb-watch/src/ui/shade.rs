@@ -127,6 +127,8 @@ pub fn draw(
         ("Wi-Fi", "Connected", (158, 202, 191))
     } else if power.ble_up {
         ("Bluetooth", "Tethered", (96, 175, 255))
+    } else if !crate::wifi::is_enabled() {
+        ("Wi-Fi", "Off", (158, 202, 191))
     } else {
         ("Wi-Fi", "Offline", (158, 202, 191))
     };
