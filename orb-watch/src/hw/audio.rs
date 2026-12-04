@@ -10,9 +10,10 @@
 
 use anyhow::{Context, Result};
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 pub struct MicChunk {
     pub pcm_16k_mono: Vec<u8>,
@@ -91,72 +92,166 @@ impl MicCapture {
     }
 }
 
-/// Streams 24 kHz mono S16_LE chunks to the watch speaker (`hw:0,0`) at 48 kHz stereo.
+/// Buffering strategy before releasing 24 kHz PCM to `aplay` to avoid ALSA underruns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackMode {
+    Streaming { prebuffer_bytes: usize },
+    CollectThenPlay { max_buffer_bytes: usize },
+}
+
+impl Default for PlaybackMode {
+    fn default() -> Self {
+        Self::Streaming {
+            prebuffer_bytes: 7_200,
+        }
+    }
+}
+
+impl PlaybackMode {
+    pub fn should_release(&self, buffered_bytes: usize, finished: bool) -> bool {
+        if finished {
+            return buffered_bytes >= 2;
+        }
+        match *self {
+            Self::Streaming { prebuffer_bytes } => buffered_bytes >= prebuffer_bytes,
+            Self::CollectThenPlay { max_buffer_bytes } => buffered_bytes >= max_buffer_bytes,
+        }
+    }
+}
+
+enum SpeakerCmd {
+    Chunk(Vec<u8>, f32),
+    Finish,
+    Abort,
+}
+
+/// Decoupled background 24 kHz mono -> 48 kHz stereo `aplay` player with pre-buffering.
 pub struct SpeakerPlayer {
-    child: Child,
-    stdin: tokio::process::ChildStdin,
-    audio_ctl_path: String,
-    prev_sample: i16,
-    odd_byte: Option<u8>,
+    cmd_tx: mpsc::UnboundedSender<SpeakerCmd>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl SpeakerPlayer {
-    pub async fn start(audio_ctl_path: &str) -> Result<Self> {
-        audio_ctl(audio_ctl_path, "spk-on").await;
+    pub fn start_async(audio_ctl_path: String, mode: PlaybackMode) -> (Self, oneshot::Receiver<()>) {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SpeakerCmd>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
 
-        let mut child = Command::new("aplay")
-            .args([
-                "-q", "-D", "hw:0,0", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw",
-            ])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("spawning aplay on hw:0,0")?;
+        let task = tokio::spawn(async move {
+            audio_ctl(&audio_ctl_path, "spk-on").await;
 
-        let stdin = child.stdin.take().context("aplay stdin")?;
-        Ok(Self {
-            child,
-            stdin,
-            audio_ctl_path: audio_ctl_path.to_string(),
-            prev_sample: 0,
-            odd_byte: None,
-        })
+            let mut child = match Command::new("aplay")
+                .args([
+                    "-q", "-D", "hw:0,0", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw",
+                    "-B", "160000", "-F", "20000",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+            {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("[audio] spawning aplay failed: {e:#}");
+                    audio_ctl(&audio_ctl_path, "spk-off").await;
+                    let _ = done_tx.send(());
+                    return;
+                }
+            };
+            let mut stdin = child.as_mut().and_then(|c| c.stdin.take());
+            let mut prev_sample: i16 = 0;
+            let mut pending: Vec<u8> = Vec::new();
+            let mut latest_vol: f32 = 0.85;
+            let mut playback_started = false;
+            let mut aborted = false;
+
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    SpeakerCmd::Chunk(pcm, vol) => {
+                        latest_vol = vol;
+                        pending.extend_from_slice(&pcm);
+                        if !playback_started && mode.should_release(pending.len(), false) {
+                            playback_started = true;
+                        }
+                        if playback_started {
+                            if !flush_pending_to_aplay(
+                                &mut stdin,
+                                &mut pending,
+                                latest_vol,
+                                &mut prev_sample,
+                            )
+                            .await
+                            {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                    SpeakerCmd::Finish => {
+                        if !pending.is_empty() {
+                            let _ = flush_pending_to_aplay(
+                                &mut stdin,
+                                &mut pending,
+                                latest_vol,
+                                &mut prev_sample,
+                            )
+                            .await;
+                        }
+                        break;
+                    }
+                    SpeakerCmd::Abort => {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+
+            drop(stdin);
+            if let Some(mut c) = child {
+                if aborted {
+                    let _ = c.kill().await;
+                }
+                let _ = c.wait().await;
+            }
+            audio_ctl(&audio_ctl_path, "spk-off").await;
+            let _ = done_tx.send(());
+        });
+
+        (Self { cmd_tx, task }, done_rx)
     }
 
-    pub async fn write_24k_mono(&mut self, pcm_24k_mono: &[u8], volume: f32) -> Result<()> {
-        let mut combined;
-        let slice = if let Some(b) = self.odd_byte.take() {
-            combined = Vec::with_capacity(pcm_24k_mono.len() + 1);
-            combined.push(b);
-            combined.extend_from_slice(pcm_24k_mono);
-            combined.as_slice()
-        } else {
-            pcm_24k_mono
-        };
-        let usable = slice.len() & !1;
-        if slice.len() > usable {
-            self.odd_byte = Some(slice[usable]);
-        }
-        if usable == 0 {
-            return Ok(());
-        }
-        let out = upsample_24k_mono_to_48k_stereo(&slice[..usable], volume, &mut self.prev_sample);
-        self.stdin.write_all(&out).await?;
-        Ok(())
+    pub fn push_24k_mono(&self, pcm: Vec<u8>, volume: f32) -> bool {
+        self.cmd_tx.send(SpeakerCmd::Chunk(pcm, volume)).is_ok()
     }
 
-    pub async fn finish(mut self) {
-        drop(self.stdin);
-        let _ = self.child.wait().await;
-        audio_ctl(&self.audio_ctl_path, "spk-off").await;
+    pub fn finish(&self) {
+        let _ = self.cmd_tx.send(SpeakerCmd::Finish);
     }
 
-    pub async fn abort(mut self) {
-        drop(self.stdin);
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
-        audio_ctl(&self.audio_ctl_path, "spk-off").await;
+    pub async fn abort(self) {
+        let _ = self.cmd_tx.send(SpeakerCmd::Abort);
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.task).await;
     }
+}
+
+async fn flush_pending_to_aplay(
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    pending: &mut Vec<u8>,
+    volume: f32,
+    prev_sample: &mut i16,
+) -> bool {
+    let usable = pending.len() & !1;
+    if usable == 0 {
+        return true;
+    }
+    let out = upsample_24k_mono_to_48k_stereo(&pending[..usable], volume, prev_sample);
+    pending.drain(..usable);
+    let Some(w) = stdin.as_mut() else {
+        return false;
+    };
+    if let Err(e) = w.write_all(&out).await {
+        eprintln!("[audio] SpeakerPlayer write failed: {e:#}");
+        return false;
+    }
+    true
 }
 
 /// Exact 3:1 integer decimation from 48 kHz stereo (using left channel) to 16 kHz mono S16_LE.
@@ -205,4 +300,27 @@ pub fn upsample_24k_mono_to_48k_stereo(raw: &[u8], volume: f32, prev: &mut i16) 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_mode_prebuffer_and_collect_release_thresholds() {
+        let stream = PlaybackMode::Streaming {
+            prebuffer_bytes: 7_200,
+        };
+        assert!(!stream.should_release(4_000, false));
+        assert!(stream.should_release(7_200, false));
+        assert!(stream.should_release(100, true));
+        assert!(!stream.should_release(0, true));
+
+        let collect = PlaybackMode::CollectThenPlay {
+            max_buffer_bytes: 240_000,
+        };
+        assert!(!collect.should_release(100_000, false));
+        assert!(collect.should_release(240_000, false));
+        assert!(collect.should_release(2, true));
+    }
 }

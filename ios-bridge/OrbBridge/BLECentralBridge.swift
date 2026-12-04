@@ -60,6 +60,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
     private var streamPump: L2CAPStreamPump?
     private let decoder = MuxFrameDecoder()
     private var router: MuxRouter!
+    private var aiRelay: AiRelay!
     private var pingTimer: DispatchSourceTimer?
     private var pingSeq: UInt64 = 0
     private var l2capRetryCount = 0
@@ -71,12 +72,20 @@ final class BLECentralBridge: NSObject, ObservableObject {
         pairedWatchName = UserDefaults.standard.string(forKey: pairedNameKey)
         router = MuxRouter(
             sendFrame: { [weak self] frame in
-                self?.sendMuxFrame(frame)
+                self?.sendMuxFrame(frame, highPriority: false)
             },
             onStats: { [weak self] newStats in
                 DispatchQueue.main.async {
                     self?.stats = newStats
                 }
+            },
+            log: { [weak self] msg in
+                self?.appendLog(msg)
+            }
+        )
+        aiRelay = AiRelay(
+            sendFrame: { [weak self] frame in
+                self?.sendMuxFrame(frame, highPriority: true)
             },
             log: { [weak self] msg in
                 self?.appendLog(msg)
@@ -274,13 +283,13 @@ final class BLECentralBridge: NSObject, ObservableObject {
         )
     }
 
-    private func sendMuxFrame(_ frame: MuxFrame) {
+    private func sendMuxFrame(_ frame: MuxFrame, highPriority: Bool = false) {
         do {
             let encoded = try frame.encode()
             bleQueue.async { [weak self] in
                 guard let self else { return }
                 if let pump = self.streamPump {
-                    pump.enqueueWrite(encoded)
+                    pump.enqueueWrite(encoded, highPriority: highPriority)
                     self.router.noteTxBytes(encoded.count)
                 } else {
                     self.appendLog("L2CAP closed; cannot send \(frame.kind)")
@@ -308,7 +317,9 @@ final class BLECentralBridge: NSObject, ObservableObject {
         streamPump = nil
         l2capChannel = nil
         decoder.reset()
+        router.shouldPauseDownlink = nil
         router.resetAll()
+        aiRelay.resetAll()
     }
 
     private func startKeepaliveTimer() {
@@ -529,11 +540,18 @@ extension BLECentralBridge: CBPeripheralDelegate {
                 do {
                     let frames = try self.decoder.push(data)
                     for frame in frames {
-                        self.router.handleIncomingFrame(frame)
+                        if frame.kind.isAi {
+                            self.aiRelay.handleIncomingFrame(frame)
+                        } else {
+                            self.router.handleIncomingFrame(frame)
+                        }
                     }
                 } catch {
                     self.appendLog("Mux decode error: \(error)")
                 }
+            },
+            onWriteDrain: { [weak self] in
+                self?.router.resumeBlockedTcpReceives()
             },
             onClosed: { [weak self] reason in
                 guard let self else { return }
@@ -551,6 +569,9 @@ extension BLECentralBridge: CBPeripheralDelegate {
             }
         )
         streamPump = pump
+        router.shouldPauseDownlink = { [weak pump] in
+            (pump?.normalQueuedBytes ?? 0) > 32_768
+        }
         pump.start()
         startKeepaliveTimer()
         DispatchQueue.main.async { self.status = .connectedL2CAPReady }
@@ -562,17 +583,35 @@ extension BLECentralBridge: CBPeripheralDelegate {
 private final class L2CAPStreamPump: NSObject, StreamDelegate {
     private let channel: CBL2CAPChannel
     private let onBytes: (Data) -> Void
+    private let onWriteDrain: () -> Void
     private let onClosed: (String) -> Void
 
     private var thread: Thread?
     private var runLoop: RunLoop?
     private var stopped = false
     private let writeLock = NSLock()
-    private var writeQueue = Data()
+    private var priorityBuffer = Data()
+    private var priorityOffset = 0
+    private var normalBuffer = Data()
+    private var normalOffset = 0
+    private var wasBackpressured = false
 
-    init(channel: CBL2CAPChannel, onBytes: @escaping (Data) -> Void, onClosed: @escaping (String) -> Void) {
+    var normalQueuedBytes: Int {
+        writeLock.lock()
+        let remaining = normalBuffer.count - normalOffset
+        writeLock.unlock()
+        return remaining
+    }
+
+    init(
+        channel: CBL2CAPChannel,
+        onBytes: @escaping (Data) -> Void,
+        onWriteDrain: @escaping () -> Void,
+        onClosed: @escaping (String) -> Void
+    ) {
         self.channel = channel
         self.onBytes = onBytes
+        self.onWriteDrain = onWriteDrain
         self.onClosed = onClosed
     }
 
@@ -599,9 +638,16 @@ private final class L2CAPStreamPump: NSObject, StreamDelegate {
         }
     }
 
-    func enqueueWrite(_ data: Data) {
+    func enqueueWrite(_ data: Data, highPriority: Bool = false) {
         writeLock.lock()
-        writeQueue.append(data)
+        if highPriority {
+            priorityBuffer.append(data)
+        } else {
+            normalBuffer.append(data)
+            if (normalBuffer.count - normalOffset) > 32_768 {
+                wasBackpressured = true
+            }
+        }
         writeLock.unlock()
 
         if let rl = runLoop {
@@ -656,21 +702,49 @@ private final class L2CAPStreamPump: NSObject, StreamDelegate {
         }
     }
 
+    private func writeNextChunk(from buffer: inout Data, offset: inout Int) -> Bool {
+        let remaining = buffer.count - offset
+        guard remaining > 0 else { return false }
+        let maxLen = min(remaining, 980)
+        let written = buffer.withUnsafeBytes { raw -> Int in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return channel.outputStream.write(base.advanced(by: offset), maxLength: maxLen)
+        }
+        if written > 0 {
+            offset += written
+            if offset >= buffer.count {
+                buffer.removeAll(keepingCapacity: true)
+                offset = 0
+            } else if offset >= 16_384 {
+                buffer.removeFirst(offset)
+                offset = 0
+            }
+            return true
+        }
+        return false
+    }
+
     private func flushWrites() {
         guard channel.outputStream.hasSpaceAvailable else { return }
+        var shouldNotifyDrain = false
         writeLock.lock()
-        defer { writeLock.unlock() }
-        while !writeQueue.isEmpty && channel.outputStream.hasSpaceAvailable {
-            let chunk = writeQueue.prefix(960)
-            let written = chunk.withUnsafeBytes { raw -> Int in
-                guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return channel.outputStream.write(ptr, maxLength: chunk.count)
-            }
-            if written > 0 {
-                writeQueue.removeFirst(written)
+        while channel.outputStream.hasSpaceAvailable {
+            if priorityOffset < priorityBuffer.count {
+                if !writeNextChunk(from: &priorityBuffer, offset: &priorityOffset) { break }
+            } else if normalOffset < normalBuffer.count {
+                if !writeNextChunk(from: &normalBuffer, offset: &normalOffset) { break }
             } else {
                 break
             }
+        }
+        if wasBackpressured && (normalBuffer.count - normalOffset) < 16_384 {
+            wasBackpressured = false
+            shouldNotifyDrain = true
+        }
+        writeLock.unlock()
+
+        if shouldNotifyDrain {
+            onWriteDrain()
         }
     }
 }

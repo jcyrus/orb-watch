@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 pub async fn run_ptt_turn(
     _cfg: &AiConfig,
-    mut audio_in_rx: mpsc::Receiver<Vec<u8>>,
+    mut audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
     // Drain audio buffer until PTT released

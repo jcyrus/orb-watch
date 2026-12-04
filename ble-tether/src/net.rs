@@ -592,17 +592,21 @@ impl NetEngine {
         for (&id, entry) in self.tcp_streams.iter_mut() {
             let sock = self.sockets.get_mut::<tcp::Socket>(entry.handle);
 
-            // 1. Write incoming BLE data into smoltcp socket
-            if !entry.pending_rx_from_ble.is_empty() && sock.can_send() {
+            // 1. Write incoming BLE data into smoltcp socket (drain across wrapped VecDeque slices)
+            while !entry.pending_rx_from_ble.is_empty() && sock.can_send() {
                 let (head, _) = entry.pending_rx_from_ble.as_slices();
                 let to_write = head.len().min(sock.send_capacity() - sock.send_queue());
-                if to_write > 0 {
-                    if let Ok(sent) = sock.send_slice(&head[..to_write]) {
+                if to_write == 0 {
+                    break;
+                }
+                match sock.send_slice(&head[..to_write]) {
+                    Ok(sent) if sent > 0 => {
                         entry.pending_rx_from_ble.drain(..sent);
                         if let Some(ack) = entry.window.note_local_consumed(sent) {
                             out_frames.push(Frame::tcp_window(id, ack));
                         }
                     }
+                    _ => break,
                 }
             }
 
@@ -1037,7 +1041,7 @@ pub async fn run_net_loop(
             _ = tokio::time::sleep(delay) => {}
         }
 
-        let can_emit_tx_data = pending_ble_out.len() < 64;
+        let can_emit_tx_data = pending_ble_out.len() < 16;
         engine.poll_with_backpressure(&mut out_frames, &mut tun_tx, can_emit_tx_data);
 
         for pkt in tun_tx.drain(..) {

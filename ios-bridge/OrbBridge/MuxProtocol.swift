@@ -26,6 +26,17 @@ public enum FrameKind: UInt8, Sendable {
     case dnsResp = 0x13
     case ping = 0x20
     case pong = 0x21
+    case aiWarm = 0x30
+    case aiStart = 0x31
+    case aiAudioUp = 0x32
+    case aiAudioUpEnd = 0x33
+    case aiAudioDown = 0x34
+    case aiTranscript = 0x35
+    case aiEnd = 0x36
+
+    public var isAi: Bool {
+        rawValue >= 0x30 && rawValue <= 0x36
+    }
 }
 
 public enum MuxProtocolError: Error, Equatable {
@@ -107,6 +118,29 @@ public struct MuxFrame: Equatable, Sendable {
         withUnsafeBytes(of: &s) { payload.append(contentsOf: $0) }
         payload.append(batteryPct)
         return MuxFrame(kind: .ping, streamId: 0, payload: payload)
+    }
+
+    public static func aiAudioDown(streamId: UInt16, data: Data) -> MuxFrame {
+        MuxFrame(kind: .aiAudioDown, streamId: streamId, payload: data)
+    }
+
+    public static func aiTranscript(streamId: UInt16, text: String) -> MuxFrame {
+        let utf8 = Data(text.utf8.prefix(MuxConstants.maxPayloadLen))
+        return MuxFrame(kind: .aiTranscript, streamId: streamId, payload: utf8)
+    }
+
+    public static func aiEnd(streamId: UInt16, status: UInt8, error: String = "") -> MuxFrame {
+        var payload = Data(capacity: 1 + min(error.utf8.count, MuxConstants.maxPayloadLen - 1))
+        payload.append(status)
+        if !error.isEmpty {
+            let maxBytes = MuxConstants.maxPayloadLen - 1
+            var endIdx = error.endIndex
+            while error[..<endIdx].utf8.count > maxBytes && endIdx > error.startIndex {
+                endIdx = error.index(before: endIdx)
+            }
+            payload.append(contentsOf: error[..<endIdx].utf8)
+        }
+        return MuxFrame(kind: .aiEnd, streamId: streamId, payload: payload)
     }
 }
 

@@ -74,20 +74,25 @@ ssh root@<watch-ip> 'cat > /sbin/alpine-init.new && chmod 755 /sbin/alpine-init.
 
 ---
 
-## Future Enhancement — Phase 2: Compressed Gemini Live Voice Relay
+## Phase 2 — Compressed Gemini Live & REST AI Relay (`0x30..=0x36`)
 
-### Why Phase 1 Benchmarks First
+### Why Phase 2 Was Needed
 
 The SM-R800's **BCM43012** supports **BLE 4.2 (1M PHY + DLE 251 bytes)** without BLE 5.0 2M PHY. Practical iOS `CBL2CAPChannel` throughput is:
 * **Foreground (`15 ms` CI):** ~35–55 KB/s (~280–440 kbps)
 * **Background / locked iPhone (`30 ms` CI):** ~20–35 KB/s (~160–280 kbps)
 
-By contrast, `orb-watch`'s direct Gemini Live WebSocket (`gemini_live.rs`) sends base64-encoded 16 kHz PCM upstream (**~43 KB/s**) and receives base64-encoded 24 kHz PCM downstream (**~64 KB/s**). While REST `TEXT` translation (~128 KB per 3 s utterance) and short buffered replies work over Phase 1 `tun0`, sustained real-time voice-to-voice streaming over locked-screen BLE 4.2 can outrun raw link throughput.
+By contrast, `orb-watch`'s direct Gemini Live WebSocket (`gemini_live.rs`) sends base64-encoded 16 kHz PCM upstream (**~45 KB/s**) and receives base64-encoded 24 kHz PCM downstream (**~68 KB/s**), which outruns BLE 4.2 and starves `aplay` on the watch speaker.
 
-### Planned Phase 2 Design (Deferred Until After Phase 1 Throughput Measurement)
+### Implemented Architecture
 
-1. **4-bit IMA-ADPCM Codec:** Compress 16 kHz PCM upstream to **8 KB/s** and 24 kHz PCM downstream to **12 KB/s** (~5x bandwidth reduction, fitting comfortably inside locked-screen BLE 4.2).
-2. **Local Voice Relay Socket + `OrbBridge` Gemini Live Proxy:**
-   * Add a lightweight mux frame kind (`0x30 VOICE_START`, `0x31 VOICE_AUDIO_UP`, `0x32 VOICE_AUDIO_DOWN`, `0x33 VOICE_TRANSCRIPT`, `0x34 VOICE_END`) or local loopback proxy in `orb-ble-tether` so `orb-watch` streams raw/ADPCM audio to `OrbBridge`.
-   * `OrbBridge` maintains the TLS WebSocket (`URLSessionWebSocketTask`) directly to `generativelanguage.googleapis.com` over iPhone cellular/Wi-Fi, encodes/decodes base64 JSON natively on the iPhone, and streams IMA-ADPCM + UTF-8 transcript deltas over L2CAP CoC.
-3. **Fallback:** Keep Phase 1 `tun0` as the universal fallback for all standard Linux networking (`ntpd`, `curl`, `gemini_rest.rs`, `ssh`).
+1. **4-bit Intel/DVI IMA-ADPCM Codec (`adpcm.rs` + `ImaAdpcm.swift`):**
+   * Compresses 16 kHz PCM upstream to **8 KB/s** and 24 kHz PCM downstream to **12 KB/s** (~5.6×–8.5× reduction including Base64/TLS elimination).
+   * Self-contained block framing (`[i16 sample0 LE, u8 step_index, u8 flags, packed nibbles...]`) keeps the decoder resilient and bit-exact between Rust and Swift.
+2. **Local AI Relay Socket (`/run/orb-ble/ai.sock`) & `OrbBridge` `AiRelay`:**
+   * `orb-ble-tether` exposes `/run/orb-ble/ai.sock`, prioritizes AI mux frames (`0x30 AI_WARM`, `0x31 AI_START`, `0x32 AI_AUDIO_UP`, `0x33 AI_AUDIO_UP_END`, `0x34 AI_AUDIO_DOWN`, `0x35 AI_TRANSCRIPT`, `0x36 AI_END`) over bulk TCP/UDP, and packs queued frames into `<= 980 B` L2CAP SDUs.
+   * `OrbBridge` (`AiRelay.swift`) terminates the Gemini Live `URLSessionWebSocketTask` and Gemini Flash REST `generateContent` requests directly over iPhone cellular/Wi-Fi, handles Base64/JSON natively, and streams ADPCM + UTF-8 transcript deltas back with a `20 s` idle watchdog.
+3. **BLE Link Hardening & Pre-Send / Pre-Receive Prep:**
+   * `orb-ble-tether` re-applies BLE 4.2 Data Length Extension (`251 octets / 2120 us`) *after* `trouble-host`'s `HCI_Reset`, widens L2CAP credits (`initial_credits = 24`, `Every(2)`), extends idle CI hold to `45 s`, and suppresses redundant GATT wake notifications during active RX.
+   * `orb-watch` sends `AiWarm` as soon as Translate/Assistant opens or PTT starts, captures mic audio into an unbounded turn buffer (30 s cap) so speech during cold setup is never dropped, pre-arms `audio-ctl.sh spk-on` + `aplay` during `Thinking`/`Translating`, and runs `SpeakerPlayer` on a background Tokio task with transport-aware pre-buffering (`150 ms` on Wi-Fi, `350 ms` on BLE AI Relay, and collect-then-play fallback over raw `tun0`).
+4. **Fallback:** Phase 1 `tun0` remains active for all general Linux networking (`ntpd`, `curl`, `ssh`) and as fallback when `/run/orb-ble/ai.sock` is unavailable.

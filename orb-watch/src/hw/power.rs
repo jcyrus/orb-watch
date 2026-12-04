@@ -35,6 +35,7 @@ pub struct PowerState {
     pub charging_full: bool,
     pub wifi_up: bool,
     pub ble_up: bool,
+    pub ble_l2cap_open: bool,
     pub ble_bonded: bool,
 }
 
@@ -50,23 +51,26 @@ pub struct BleStatusSnapshot {
     #[serde(default)]
     pub connected: bool,
     #[serde(default)]
+    pub l2cap_open: bool,
+    #[serde(default)]
     pub bonded: bool,
     #[serde(default)]
     pub updated_epoch_ms: u64,
 }
 
-pub fn parse_ble_status_str(raw: &str, now_epoch_ms: u64) -> (bool, bool) {
+pub fn parse_ble_status_str(raw: &str, now_epoch_ms: u64) -> (bool, bool, bool) {
     let Ok(s) = serde_json::from_str::<BleStatusSnapshot>(raw) else {
-        return (false, false);
+        return (false, false, false);
     };
     let same_era = (now_epoch_ms >= 1_700_000_000_000) == (s.updated_epoch_ms >= 1_700_000_000_000);
     let fresh = !same_era || now_epoch_ms.abs_diff(s.updated_epoch_ms) <= 30_000;
-    (s.connected && fresh, s.bonded)
+    let connected = s.connected && fresh;
+    (connected, s.bonded, connected && s.l2cap_open)
 }
 
-pub fn read_ble_status(path: &str) -> (bool, bool) {
+pub fn read_ble_status(path: &str) -> (bool, bool, bool) {
     let Ok(raw) = fs::read_to_string(path) else {
-        return (false, false);
+        return (false, false, false);
     };
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -106,7 +110,7 @@ pub fn read_power_state() -> PowerState {
     let wifi_up = fs::read_to_string("/sys/class/net/wlan0/operstate")
         .map(|s| s.trim() == "up")
         .unwrap_or(false);
-    let (ble_up, ble_bonded) = read_ble_status(BLE_STATUS_PATH);
+    let (ble_up, ble_bonded, ble_l2cap_open) = read_ble_status(BLE_STATUS_PATH);
 
     PowerState {
         docked,
@@ -116,6 +120,7 @@ pub fn read_power_state() -> PowerState {
         charging_full,
         wifi_up,
         ble_up,
+        ble_l2cap_open,
         ble_bonded,
     }
 }
@@ -258,9 +263,9 @@ mod tests {
 
     #[test]
     fn ble_status_parser_checks_freshness() {
-        let json = r#"{"connected":true,"bonded":true,"updated_epoch_ms":1764650000000}"#;
-        assert_eq!(parse_ble_status_str(json, 1764650005000), (true, true));
-        assert_eq!(parse_ble_status_str(json, 1764650060000), (false, true));
-        assert_eq!(parse_ble_status_str("not-json", 1764650005000), (false, false));
+        let json = r#"{"connected":true,"l2cap_open":true,"bonded":true,"updated_epoch_ms":1764650000000}"#;
+        assert_eq!(parse_ble_status_str(json, 1764650005000), (true, true, true));
+        assert_eq!(parse_ble_status_str(json, 1764650060000), (false, true, false));
+        assert_eq!(parse_ble_status_str("not-json", 1764650005000), (false, false, false));
     }
 }

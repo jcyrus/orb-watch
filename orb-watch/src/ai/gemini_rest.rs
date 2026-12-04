@@ -6,10 +6,42 @@ use crate::ai::AiEvent;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 const GEMINI_REST_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static NO_THINKING_MODELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    if let Some(c) = HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .build()
+        .context("building HTTP client")?;
+    let _ = HTTP_CLIENT.set(client);
+    Ok(HTTP_CLIENT.get().expect("initialized HTTP client"))
+}
+
+fn model_supports_thinking(model_path: &str) -> bool {
+    let set = NO_THINKING_MODELS.get_or_init(|| Mutex::new(HashSet::new()));
+    set.lock()
+        .map(|g| !g.contains(model_path))
+        .unwrap_or(true)
+}
+
+fn mark_no_thinking_model(model_path: &str) {
+    let set = NO_THINKING_MODELS.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut g) = set.lock() {
+        g.insert(model_path.to_string());
+    }
+}
 
 /// Encodes raw 16 kHz mono S16_LE PCM bytes into a standard 44-byte RIFF/WAVE container.
 pub fn pcm16k_mono_to_wav(pcm: &[u8]) -> Vec<u8> {
@@ -47,7 +79,7 @@ pub async fn run_audio_to_text_turn(
     model: &str,
     system_prompt: &str,
     temperature: Option<f32>,
-    mut audio_in_rx: mpsc::Receiver<Vec<u8>>,
+    mut audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
     if api_key.is_empty() || api_key.starts_with("REPLACE_") {
@@ -70,12 +102,10 @@ pub async fn run_audio_to_text_turn(
     let model_path = normalize_model_resource(model);
     let url = format!("{GEMINI_REST_BASE}/{model_path}:generateContent?key={api_key}");
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("building HTTP client")?;
+    let client = shared_http_client()?;
+    let include_thinking = model_supports_thinking(&model_path);
 
-    let mut payload = build_payload(system_prompt, &b64_wav, temperature, true);
+    let mut payload = build_payload(system_prompt, &b64_wav, temperature, include_thinking);
     eprintln!(
         "[ai-rest] POST {model_path} ({} wav bytes)",
         wav.len()
@@ -92,8 +122,12 @@ pub async fn run_audio_to_text_turn(
     let mut body_text = resp.text().await.unwrap_or_default();
 
     // Retry once without thinkingConfig if the target model rejects thinkingBudget=0.
-    if status.as_u16() == 400 && body_text.to_ascii_lowercase().contains("thinking") {
+    if include_thinking
+        && status.as_u16() == 400
+        && body_text.to_ascii_lowercase().contains("thinking")
+    {
         eprintln!("[ai-rest] retrying without thinkingConfig");
+        mark_no_thinking_model(&model_path);
         payload = build_payload(system_prompt, &b64_wav, temperature, false);
         resp = client
             .post(&url)

@@ -50,6 +50,10 @@ final class MuxRouter {
     private var tcpStreams: [UInt16: TcpStream] = [:]
     private var udpFlows: [UInt16: UdpFlow] = [:]
     private var stats = MuxStats()
+    private var statsWorkItem: DispatchWorkItem?
+    private var lastReportedStreams: Int = -1
+
+    var shouldPauseDownlink: (() -> Bool)?
 
     init(
         sendFrame: @escaping (MuxFrame) -> Void,
@@ -86,6 +90,8 @@ final class MuxRouter {
     func resetAll() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.statsWorkItem?.cancel()
+            self.statsWorkItem = nil
             for stream in self.tcpStreams.values {
                 stream.connection.cancel()
             }
@@ -95,13 +101,42 @@ final class MuxRouter {
             self.tcpStreams.removeAll()
             self.udpFlows.removeAll()
             self.stats.activeStreams = 0
-            self.emitStats()
+            self.emitStats(immediate: true)
         }
     }
 
-    private func emitStats() {
+    func resumeBlockedTcpReceives() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for stream in self.tcpStreams.values where stream.isReady && !stream.recvLoopRunning {
+                if stream.pendingToWatch.count < Int(MuxConstants.initialTcpWindow / 2)
+                    && !(self.shouldPauseDownlink?() ?? false)
+                {
+                    self.startTcpReceive(stream)
+                }
+            }
+        }
+    }
+
+    private func emitStats(immediate: Bool = false) {
         stats.activeStreams = tcpStreams.count
-        onStats(stats)
+        let streamCountChanged = stats.activeStreams != lastReportedStreams
+        if immediate || streamCountChanged {
+            statsWorkItem?.cancel()
+            statsWorkItem = nil
+            lastReportedStreams = stats.activeStreams
+            onStats(stats)
+            return
+        }
+        guard statsWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.statsWorkItem = nil
+            self.lastReportedStreams = self.stats.activeStreams
+            self.onStats(self.stats)
+        }
+        statsWorkItem = work
+        queue.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     private func processFrame(_ frame: MuxFrame) {
@@ -233,8 +268,10 @@ final class MuxRouter {
                     }
                     return
                 }
-                // Apply backpressure on NWConnection if watch receive window is temporarily exhausted
-                if stream.pendingToWatch.count < Int(MuxConstants.initialTcpWindow) {
+                // Apply backpressure on NWConnection if watch receive window or L2CAP write queue is full
+                if stream.pendingToWatch.count < Int(MuxConstants.initialTcpWindow)
+                    && !(self.shouldPauseDownlink?() ?? false)
+                {
                     self.scheduleTcpReceive(stream)
                 } else {
                     stream.recvLoopRunning = false
@@ -251,7 +288,10 @@ final class MuxRouter {
             stream.peerCredit -= UInt32(chunkLen)
             sendFrame(.tcpData(streamId: stream.id, data: Data(chunk)))
         }
-        if stream.isReady && !stream.recvLoopRunning && stream.pendingToWatch.count < Int(MuxConstants.initialTcpWindow / 2) {
+        if stream.isReady && !stream.recvLoopRunning
+            && stream.pendingToWatch.count < Int(MuxConstants.initialTcpWindow / 2)
+            && !(shouldPauseDownlink?() ?? false)
+        {
             startTcpReceive(stream)
         }
     }

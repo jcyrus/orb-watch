@@ -1,9 +1,11 @@
+mod ai_relay;
 mod bcm43012;
 mod ble;
 mod mux;
 mod net;
 mod wifi_coord;
 
+use crate::ai_relay::DEFAULT_AI_SOCK_PATH;
 use crate::bcm43012::{DEFAULT_BD_ADDR_PATH, DEFAULT_HCD_PATH, DEFAULT_UART_PATH};
 use crate::ble::BleTelemetry;
 use crate::mux::Frame;
@@ -38,6 +40,7 @@ struct CliArgs {
     bd_addr: String,
     bond_file: PathBuf,
     status_file: PathBuf,
+    ai_sock: PathBuf,
 }
 
 impl CliArgs {
@@ -49,6 +52,7 @@ impl CliArgs {
             bd_addr: DEFAULT_BD_ADDR_PATH.to_string(),
             bond_file: PathBuf::from(DEFAULT_BOND_FILE),
             status_file: PathBuf::from(DEFAULT_STATUS_FILE),
+            ai_sock: PathBuf::from(DEFAULT_AI_SOCK_PATH),
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -75,6 +79,11 @@ impl CliArgs {
                 "--status-file" => {
                     if let Some(v) = args.next() {
                         cfg.status_file = PathBuf::from(v);
+                    }
+                }
+                "--ai-sock" => {
+                    if let Some(v) = args.next() {
+                        cfg.ai_sock = PathBuf::from(v);
                     }
                 }
                 _ => {}
@@ -170,10 +179,15 @@ async fn main() -> Result<()> {
 
     let (to_ble_tx, to_ble_rx) = mpsc::channel::<Frame>(128);
     let (from_ble_tx, from_ble_rx) = mpsc::channel::<Frame>(128);
+    let (ai_to_ble_tx, ai_to_ble_rx) = mpsc::channel::<Frame>(128);
+    let (ai_from_ble_tx, ai_from_ble_rx) = mpsc::channel::<Frame>(128);
     let (ble_reset_tx, ble_reset_rx) = mpsc::channel::<bool>(16);
+    let (ai_ble_reset_tx, ai_ble_reset_rx) = mpsc::channel::<bool>(16);
     let (telemetry_tx, mut telemetry_rx) = tokio::sync::watch::channel(BleTelemetry::default());
+    let (l2cap_open_tx, l2cap_open_rx) = tokio::sync::watch::channel(false);
     let (battery_tx, battery_rx) = tokio::sync::watch::channel(read_battery_pct());
     let (route_mode_tx, route_mode_rx) = tokio::sync::watch::channel(net::BleRouteMode::Off);
+    let boost_notify = Arc::new(tokio::sync::Notify::new());
     let repair_flag = Arc::new(AtomicBool::new(false));
     let repair_notify = Arc::new(tokio::sync::Notify::new());
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -224,6 +238,7 @@ async fn main() -> Result<()> {
 
     // Spawn dedicated single-threaded LocalSet runtime for !Send trouble-host stack
     let bond_path = cfg.bond_file.clone();
+    let boost_notify_ble = boost_notify.clone();
     let repair_notify_ble = repair_notify.clone();
     let shutdown_flag_ble = shutdown_flag.clone();
     let shutdown_notify_ble = shutdown_notify.clone();
@@ -240,7 +255,11 @@ async fn main() -> Result<()> {
                     &bond_path,
                     to_ble_rx,
                     from_ble_tx,
+                    ai_to_ble_rx,
+                    ai_from_ble_tx,
                     ble_reset_tx,
+                    ai_ble_reset_tx,
+                    boost_notify_ble,
                     telemetry_tx,
                     repair_flag,
                     repair_notify_ble,
@@ -267,8 +286,26 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Spawn local Unix socket AI relay server
+    let ai_sock_path = cfg.ai_sock.clone();
+    let ai_relay_task = tokio::spawn(async move {
+        if let Err(e) = ai_relay::run_ai_relay_server(
+            ai_sock_path,
+            ai_to_ble_tx,
+            ai_from_ble_rx,
+            ai_ble_reset_rx,
+            boost_notify,
+            l2cap_open_rx,
+        )
+        .await
+        {
+            log::error!("AI relay server exited: {e:#}");
+        }
+    });
+
     // Status writer + Wi-Fi scan pause coordinator
     let status_file = cfg.status_file.clone();
+    let ai_sock_cleanup = cfg.ai_sock.clone();
     let mut wifi_policy = WifiPausePolicy::new();
     let mut wifi_down_streak: u8 = 0;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -280,11 +317,13 @@ async fn main() -> Result<()> {
                 let _ = route_mode_tx.send(net::BleRouteMode::Off);
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 let _ = fs::remove_file(&status_file);
+                let _ = fs::remove_file(&ai_sock_cleanup);
                 return Ok(());
             }
             _ = tick.tick() => {
                 let _ = battery_tx.send(read_battery_pct());
                 let tel = telemetry_rx.borrow().clone();
+                let _ = l2cap_open_tx.send(tel.l2cap_open);
                 let wifi_up = read_wifi_up();
                 let _ = route_mode_tx.send(debounced_ble_route_mode(
                     tel.connected,
@@ -294,12 +333,13 @@ async fn main() -> Result<()> {
                 let action = wifi_policy.update(tel.connected, read_docked(), wifi_up, Instant::now());
                 apply_wpa_action(action);
                 write_status(&status_file, &tel, wifi_policy.is_paused());
-                if ble_thread.is_finished() || net_task.is_finished() {
+                if ble_thread.is_finished() || net_task.is_finished() || ai_relay_task.is_finished() {
                     break;
                 }
             }
             Ok(()) = telemetry_rx.changed() => {
                 let tel = telemetry_rx.borrow().clone();
+                let _ = l2cap_open_tx.send(tel.l2cap_open);
                 let wifi_up = read_wifi_up();
                 let _ = route_mode_tx.send(debounced_ble_route_mode(
                     tel.connected,

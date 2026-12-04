@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 use trouble_host::l2cap::L2capChannelWriter;
 use trouble_host::prelude::*;
 
@@ -35,7 +35,7 @@ pub const SERVICE_UUID_LE: [u8; 16] = [
 
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 4;
-const IDLE_CI_THRESHOLD: Duration = Duration::from_secs(15);
+const IDLE_CI_THRESHOLD: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub struct BleTelemetry {
@@ -440,6 +440,37 @@ async fn send_l2cap_encoded<C: bt_hci::controller::Controller>(
     SendL2capOutcome::Ok
 }
 
+/// Packs `first` plus any immediately queued frames (AI prioritized over TCP/UDP) into one L2CAP SDU.
+fn collect_coalesced_batch(
+    first: Frame,
+    max_sdu: usize,
+    ai_rx: &mut mpsc::Receiver<Frame>,
+    net_rx: &mut mpsc::Receiver<Frame>,
+    staged: &mut Option<Frame>,
+) -> Result<Vec<u8>> {
+    let mut buf = first.encode()?;
+    while buf.len() < max_sdu {
+        let next = match ai_rx.try_recv() {
+            Ok(f) => f,
+            Err(_) => match net_rx.try_recv() {
+                Ok(f) => f,
+                Err(_) => break,
+            },
+        };
+        let encoded = match next.encode() {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        if buf.len() + encoded.len() <= max_sdu {
+            buf.extend_from_slice(&encoded);
+        } else {
+            *staged = Some(next);
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 /// Runs the BLE peripheral stack on the current single-threaded Tokio `LocalSet`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ble_local(
@@ -447,7 +478,11 @@ pub async fn run_ble_local(
     bond_path: &Path,
     mut to_ble_rx: mpsc::Receiver<Frame>,
     from_ble_tx: mpsc::Sender<Frame>,
+    mut ai_to_ble_rx: mpsc::Receiver<Frame>,
+    ai_from_ble_tx: mpsc::Sender<Frame>,
     ble_reset_tx: mpsc::Sender<bool>,
+    ai_ble_reset_tx: mpsc::Sender<bool>,
+    boost_notify: Arc<Notify>,
     telemetry_tx: tokio::sync::watch::Sender<BleTelemetry>,
     repair_flag: Arc<AtomicBool>,
     repair_notify: Arc<tokio::sync::Notify>,
@@ -527,9 +562,11 @@ pub async fn run_ble_local(
             };
             let _ = telemetry_tx.send(tel.clone());
             let _ = ble_reset_tx.send(false).await;
+            let _ = ai_ble_reset_tx.send(false).await;
 
             // Drain stale outbound frames while disconnected
             while to_ble_rx.try_recv().is_ok() {}
+            while ai_to_ble_rx.try_recv().is_ok() {}
 
             log::info!("advertising as 'orb-watch' (bonded={})", !bonds.is_empty());
             let adv_params = AdvertisementParameters {
@@ -578,14 +615,27 @@ pub async fn run_ble_local(
             let l2cap_cfg = L2capChannelConfig {
                 mtu: Some(980),
                 mps: Some(247),
-                flow_policy: CreditFlowPolicy::Every(4),
-                initial_credits: Some(16),
+                flow_policy: CreditFlowPolicy::Every(2),
+                initial_credits: Some(24),
             };
+
+            // Enforce BLE 4.2 Data Length Extension (251 octets) after trouble-host's HCI_Reset.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                conn.update_data_length(&stack, 251, 2120),
+            )
+            .await
+            {
+                Ok(Ok(())) => log::info!("BLE DLE updated (251 octets / 2120 us)"),
+                Ok(Err(e)) => log::warn!("BLE DLE update skipped: {e:?}"),
+                Err(_) => log::warn!("BLE DLE update timed out"),
+            }
 
             tel.connected = true;
             tel.peer = peer_str.clone();
             let _ = telemetry_tx.send(tel.clone());
             let _ = ble_reset_tx.send(true).await;
+            let _ = ai_ble_reset_tx.send(true).await;
 
             let active_params = RequestedConnParams {
                 min_connection_interval: embassy_time::Duration::from_millis(15),
@@ -604,6 +654,7 @@ pub async fn run_ble_local(
                 max_event_length: embassy_time::Duration::from_millis(0),
             };
 
+            let mut pending_ai_out: Vec<Frame> = Vec::new();
             let mut pending_out: Vec<Frame> = Vec::new();
             let mut last_traffic = Instant::now();
             let mut l2cap_closed_since = Instant::now();
@@ -712,12 +763,61 @@ pub async fn run_ble_local(
                             }
                         }
                     }
+                    _ = boost_notify.notified() => {
+                        last_traffic = Instant::now();
+                        if last_wake_sent.elapsed() >= Duration::from_secs(3) {
+                            last_wake_sent = Instant::now();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
+                            )
+                            .await;
+                        }
+                        if is_idle_ci {
+                            is_idle_ci = false;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                conn.update_connection_params(&stack, &active_params),
+                            )
+                            .await;
+                            if !conn.is_connected() {
+                                break;
+                            }
+                        }
+                        None
+                    }
+                    Some(frame) = ai_to_ble_rx.recv() => {
+                        last_traffic = Instant::now();
+                        if last_wake_sent.elapsed() >= Duration::from_secs(2) {
+                            last_wake_sent = Instant::now();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
+                            )
+                            .await;
+                        }
+                        if is_idle_ci {
+                            is_idle_ci = false;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(800),
+                                conn.update_connection_params(&stack, &active_params),
+                            )
+                            .await;
+                            if !conn.is_connected() {
+                                break;
+                            }
+                        }
+                        if pending_ai_out.len() < 64 {
+                            pending_ai_out.push(frame);
+                        }
+                        None
+                    }
                     Some(frame) = to_ble_rx.recv() => {
                         last_traffic = Instant::now();
                         if last_wake_sent.elapsed() >= Duration::from_secs(2) {
                             last_wake_sent = Instant::now();
                             match tokio::time::timeout(
-                                Duration::from_secs(2),
+                                Duration::from_millis(800),
                                 server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
                             )
                             .await
@@ -736,7 +836,7 @@ pub async fn run_ble_local(
                         if is_idle_ci {
                             is_idle_ci = false;
                             let _ = tokio::time::timeout(
-                                Duration::from_secs(2),
+                                Duration::from_millis(800),
                                 conn.update_connection_params(&stack, &active_params),
                             )
                             .await;
@@ -789,6 +889,7 @@ pub async fn run_ble_local(
                 tel.l2cap_open = true;
                 let _ = telemetry_tx.send(tel.clone());
 
+                let max_sdu = (ch.peer_mtu() as usize).min(980).max(23);
                 let (mut l2cap_tx, mut l2cap_rx) = ch.split();
                 let rx_bytes_delta = AtomicU64::new(0);
                 let last_rx_cell = Cell::new(now_open);
@@ -819,7 +920,12 @@ pub async fn run_ble_local(
                                 match decoder.push(&l2cap_rx_buf[..n]) {
                                     Ok(frames) => {
                                         for f in frames {
-                                            if from_ble_tx.send(f).await.is_err() {
+                                            let res = if f.kind.is_ai() {
+                                                ai_from_ble_tx.send(f).await
+                                            } else {
+                                                from_ble_tx.send(f).await
+                                            };
+                                            if res.is_err() {
                                                 break;
                                             }
                                         }
@@ -845,40 +951,39 @@ pub async fn run_ble_local(
 
                 let ctrl_tx_fut = async {
                     let mut exit_reason: Option<L2capSessionExit> = None;
+                    let mut staged_tx: Option<Frame> = None;
 
-                    if !pending_out.is_empty() {
-                        for frame in pending_out.drain(..) {
-                            if let Ok(encoded) = frame.encode() {
-                                tx_bytes_total += encoded.len() as u64;
-                                match send_l2cap_encoded(&mut l2cap_tx, &stack, &encoded).await {
-                                    SendL2capOutcome::Ok => {
-                                        send_timeouts = 0;
+                    for frame in pending_ai_out.drain(..).chain(pending_out.drain(..)) {
+                        if let Ok(encoded) = frame.encode() {
+                            tx_bytes_total += encoded.len() as u64;
+                            match send_l2cap_encoded(&mut l2cap_tx, &stack, &encoded).await {
+                                SendL2capOutcome::Ok => {
+                                    send_timeouts = 0;
+                                }
+                                SendL2capOutcome::Err(e) => {
+                                    log::warn!("L2CAP send failed: {e}");
+                                    exit_reason = Some(if !conn.is_connected() {
+                                        log::info!("BLE disconnected during L2CAP flush");
+                                        L2capSessionExit::BleDisconnected
+                                    } else {
+                                        L2capSessionExit::ChannelClosed
+                                    });
+                                    break;
+                                }
+                                SendL2capOutcome::Timeout => {
+                                    log::warn!("L2CAP send timed out; closing channel");
+                                    send_timeouts = send_timeouts.saturating_add(1);
+                                    if (send_timeouts >= 2
+                                        && last_rx_cell.get().elapsed() >= Duration::from_secs(12))
+                                        || !conn.is_connected()
+                                    {
+                                        log::warn!("L2CAP stalled with no RX; disconnecting BLE to recover");
+                                        conn.disconnect();
+                                        exit_reason = Some(L2capSessionExit::BleDisconnected);
+                                    } else {
+                                        exit_reason = Some(L2capSessionExit::ChannelClosed);
                                     }
-                                    SendL2capOutcome::Err(e) => {
-                                        log::warn!("L2CAP send failed: {e}");
-                                        exit_reason = Some(if !conn.is_connected() {
-                                            log::info!("BLE disconnected during L2CAP flush");
-                                            L2capSessionExit::BleDisconnected
-                                        } else {
-                                            L2capSessionExit::ChannelClosed
-                                        });
-                                        break;
-                                    }
-                                    SendL2capOutcome::Timeout => {
-                                        log::warn!("L2CAP send timed out; closing channel");
-                                        send_timeouts = send_timeouts.saturating_add(1);
-                                        if (send_timeouts >= 2
-                                            && last_rx_cell.get().elapsed() >= Duration::from_secs(12))
-                                            || !conn.is_connected()
-                                        {
-                                            log::warn!("L2CAP stalled with no RX; disconnecting BLE to recover");
-                                            conn.disconnect();
-                                            exit_reason = Some(L2capSessionExit::BleDisconnected);
-                                        } else {
-                                            exit_reason = Some(L2capSessionExit::ChannelClosed);
-                                        }
-                                        break;
-                                    }
+                                    break;
                                 }
                             }
                         }
@@ -903,173 +1008,206 @@ pub async fn run_ble_local(
                                 break L2capSessionExit::BleDisconnected;
                             }
 
-                            tokio::select! {
-                                _ = shutdown_notify.notified() => {
-                                    log::info!("shutdown requested: disconnecting BLE");
-                                    conn.disconnect();
-                                    break L2capSessionExit::Shutdown;
-                                }
-                                _ = repair_notify.notified() => {
-                                    log::info!("SIGUSR1 re-pair notified while connected: disconnecting");
-                                    conn.disconnect();
-                                    break L2capSessionExit::BleDisconnected;
-                                }
-                                _ = rx_closed_notify.notified() => {
-                                    if !conn.is_connected() {
-                                        log::info!("BLE disconnected during L2CAP I/O");
+                            let next_outbound = if let Some(frame) = staged_tx.take() {
+                                Some(frame)
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown_notify.notified() => {
+                                        log::info!("shutdown requested: disconnecting BLE");
+                                        conn.disconnect();
+                                        break L2capSessionExit::Shutdown;
+                                    }
+                                    _ = repair_notify.notified() => {
+                                        log::info!("SIGUSR1 re-pair notified while connected: disconnecting");
+                                        conn.disconnect();
                                         break L2capSessionExit::BleDisconnected;
                                     }
-                                    break L2capSessionExit::ChannelClosed;
-                                }
-                                _ = rx_activity_notify.notified() => {
-                                    send_timeouts = 0;
-                                    if last_wake_sent.elapsed() >= Duration::from_secs(5) {
-                                        last_wake_sent = Instant::now();
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
-                                        )
-                                        .await;
-                                    }
-                                    if is_idle_ci {
-                                        is_idle_ci = false;
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            conn.update_connection_params(&stack, &active_params),
-                                        )
-                                        .await;
+                                    _ = rx_closed_notify.notified() => {
                                         if !conn.is_connected() {
+                                            log::info!("BLE disconnected during L2CAP I/O");
                                             break L2capSessionExit::BleDisconnected;
                                         }
+                                        break L2capSessionExit::ChannelClosed;
                                     }
-                                }
-                                ev = gatt_conn.next() => {
-                                    match ev {
-                                        GattConnectionEvent::Disconnected { reason } => {
-                                            log::info!("BLE disconnected: {reason:?}");
-                                            break L2capSessionExit::BleDisconnected;
+                                    _ = boost_notify.notified() => {
+                                        last_traffic_cell.set(Instant::now());
+                                        if last_rx_cell.get().elapsed() >= Duration::from_secs(3)
+                                            && last_wake_sent.elapsed() >= Duration::from_secs(3)
+                                        {
+                                            last_wake_sent = Instant::now();
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(800),
+                                                server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
+                                            )
+                                            .await;
                                         }
-                                        GattConnectionEvent::PairingComplete { security_level, bond } => {
-                                            log::info!("pairing complete: {security_level:?}, bonded={}", bond.is_some());
-                                            if let Some(b) = bond {
-                                                bonds.retain(|x| x.identity != b.identity);
-                                                bonds.push(b);
-                                                save_bonds(bond_path, &bonds);
-                                                tel.bonded = true;
-                                                let _ = telemetry_tx.send(tel.clone());
+                                        if is_idle_ci {
+                                            is_idle_ci = false;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(800),
+                                                conn.update_connection_params(&stack, &active_params),
+                                            )
+                                            .await;
+                                            if !conn.is_connected() {
+                                                break L2capSessionExit::BleDisconnected;
                                             }
                                         }
-                                        GattConnectionEvent::PairingFailed(e) => {
-                                            log::warn!("pairing failed: {e:?}");
+                                        None
+                                    }
+                                    Some(frame) = ai_to_ble_rx.recv() => Some(frame),
+                                    Some(frame) = to_ble_rx.recv() => Some(frame),
+                                    _ = rx_activity_notify.notified() => {
+                                        send_timeouts = 0;
+                                        if is_idle_ci {
+                                            is_idle_ci = false;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(800),
+                                                conn.update_connection_params(&stack, &active_params),
+                                            )
+                                            .await;
+                                            if !conn.is_connected() {
+                                                break L2capSessionExit::BleDisconnected;
+                                            }
                                         }
-                                        GattConnectionEvent::BondLost => {
-                                            log::warn!("peer lost bond; requesting security again");
-                                            let _ = conn.request_security();
-                                        }
-                                        GattConnectionEvent::Gatt { event } => {
-                                            match event {
-                                                GattEvent::Write(w) => {
-                                                    if w.handle() == server.tether.time_sync.handle {
-                                                        if let Ok(bytes) = w.value(&server.tether.time_sync) {
-                                                            maybe_sync_system_clock(&bytes);
+                                        None
+                                    }
+                                    ev = gatt_conn.next() => {
+                                        match ev {
+                                            GattConnectionEvent::Disconnected { reason } => {
+                                                log::info!("BLE disconnected: {reason:?}");
+                                                break L2capSessionExit::BleDisconnected;
+                                            }
+                                            GattConnectionEvent::PairingComplete { security_level, bond } => {
+                                                log::info!("pairing complete: {security_level:?}, bonded={}", bond.is_some());
+                                                if let Some(b) = bond {
+                                                    bonds.retain(|x| x.identity != b.identity);
+                                                    bonds.push(b);
+                                                    save_bonds(bond_path, &bonds);
+                                                    tel.bonded = true;
+                                                    let _ = telemetry_tx.send(tel.clone());
+                                                }
+                                            }
+                                            GattConnectionEvent::PairingFailed(e) => {
+                                                log::warn!("pairing failed: {e:?}");
+                                            }
+                                            GattConnectionEvent::BondLost => {
+                                                log::warn!("peer lost bond; requesting security again");
+                                                let _ = conn.request_security();
+                                            }
+                                            GattConnectionEvent::Gatt { event } => {
+                                                match event {
+                                                    GattEvent::Write(w) => {
+                                                        if w.handle() == server.tether.time_sync.handle {
+                                                            if let Ok(bytes) = w.value(&server.tether.time_sync) {
+                                                                maybe_sync_system_clock(&bytes);
+                                                            }
+                                                        }
+                                                        if let Ok(reply) = w.accept() {
+                                                            reply.send().await;
                                                         }
                                                     }
-                                                    if let Ok(reply) = w.accept() {
-                                                        reply.send().await;
-                                                    }
-                                                }
-                                                other => {
-                                                    if let Ok(reply) = other.accept() {
-                                                        reply.send().await;
+                                                    other => {
+                                                        if let Ok(reply) = other.accept() {
+                                                            reply.send().await;
+                                                        }
                                                     }
                                                 }
                                             }
+                                            _ => {}
                                         }
-                                        _ => {}
+                                        None
+                                    }
+                                    _ = ci_tick.tick() => {
+                                        tel.rx_bytes = rx_bytes_total + rx_bytes_delta.load(Ordering::Relaxed);
+                                        tel.tx_bytes = tx_bytes_total;
+                                        let _ = telemetry_tx.send(tel.clone());
+                                        if !is_idle_ci && last_traffic_cell.get().elapsed() >= IDLE_CI_THRESHOLD {
+                                            is_idle_ci = true;
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(800),
+                                                conn.update_connection_params(&stack, &idle_params),
+                                            )
+                                            .await;
+                                            if !conn.is_connected() {
+                                                break L2capSessionExit::BleDisconnected;
+                                            }
+                                            log::debug!("BLE link idle -> switched to low-power 180-240ms CI");
+                                        }
+                                        None
                                     }
                                 }
-                                Some(frame) = to_ble_rx.recv() => {
-                                    last_traffic_cell.set(Instant::now());
-                                    let wake_interval = if last_rx_cell.get().elapsed() >= Duration::from_secs(4) {
-                                        Duration::from_secs(2)
-                                    } else {
-                                        Duration::from_secs(5)
-                                    };
-                                    if last_wake_sent.elapsed() >= wake_interval {
-                                        last_wake_sent = Instant::now();
-                                        match tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
-                                        )
-                                        .await
+                            };
+
+                            let Some(frame) = next_outbound else {
+                                continue;
+                            };
+
+                            last_traffic_cell.set(Instant::now());
+                            if last_rx_cell.get().elapsed() >= Duration::from_secs(4)
+                                && last_wake_sent.elapsed() >= Duration::from_secs(3)
+                            {
+                                last_wake_sent = Instant::now();
+                                match tokio::time::timeout(
+                                    Duration::from_millis(800),
+                                    server.tether.control_wake.notify(&gatt_conn, &[0x01], false),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        log::info!("sent GATT WAKE notification to iOS OrbBridge");
+                                    }
+                                    Ok(Err(e)) => {
+                                        log::debug!("wake notify skipped: {e:?}");
+                                    }
+                                    Err(_) => {
+                                        log::warn!("GATT WAKE notify timed out");
+                                    }
+                                }
+                            }
+                            if is_idle_ci {
+                                is_idle_ci = false;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(800),
+                                    conn.update_connection_params(&stack, &active_params),
+                                )
+                                .await;
+                                if !conn.is_connected() {
+                                    break L2capSessionExit::BleDisconnected;
+                                }
+                            }
+                            if let Ok(encoded) = collect_coalesced_batch(
+                                frame,
+                                max_sdu,
+                                &mut ai_to_ble_rx,
+                                &mut to_ble_rx,
+                                &mut staged_tx,
+                            ) {
+                                tx_bytes_total += encoded.len() as u64;
+                                match send_l2cap_encoded(&mut l2cap_tx, &stack, &encoded).await {
+                                    SendL2capOutcome::Ok => {
+                                        send_timeouts = 0;
+                                    }
+                                    SendL2capOutcome::Err(e) => {
+                                        log::warn!("L2CAP send failed: {e}");
+                                        if !conn.is_connected() {
+                                            log::info!("BLE disconnected during L2CAP I/O");
+                                            break L2capSessionExit::BleDisconnected;
+                                        }
+                                        break L2capSessionExit::ChannelClosed;
+                                    }
+                                    SendL2capOutcome::Timeout => {
+                                        log::warn!("L2CAP send timed out; closing channel");
+                                        send_timeouts = send_timeouts.saturating_add(1);
+                                        if (send_timeouts >= 2
+                                            && last_rx_cell.get().elapsed() >= Duration::from_secs(12))
+                                            || !conn.is_connected()
                                         {
-                                            Ok(Ok(())) => {
-                                                log::info!("sent GATT WAKE notification to iOS OrbBridge");
-                                            }
-                                            Ok(Err(e)) => {
-                                                log::debug!("wake notify skipped: {e:?}");
-                                            }
-                                            Err(_) => {
-                                                log::warn!("GATT WAKE notify timed out");
-                                            }
-                                        }
-                                    }
-                                    if is_idle_ci {
-                                        is_idle_ci = false;
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            conn.update_connection_params(&stack, &active_params),
-                                        )
-                                        .await;
-                                        if !conn.is_connected() {
+                                            log::warn!("L2CAP stalled with no RX; disconnecting BLE to recover");
+                                            conn.disconnect();
                                             break L2capSessionExit::BleDisconnected;
                                         }
-                                    }
-                                    if let Ok(encoded) = frame.encode() {
-                                        tx_bytes_total += encoded.len() as u64;
-                                        match send_l2cap_encoded(&mut l2cap_tx, &stack, &encoded).await {
-                                            SendL2capOutcome::Ok => {
-                                                send_timeouts = 0;
-                                            }
-                                            SendL2capOutcome::Err(e) => {
-                                                log::warn!("L2CAP send failed: {e}");
-                                                if !conn.is_connected() {
-                                                    log::info!("BLE disconnected during L2CAP I/O");
-                                                    break L2capSessionExit::BleDisconnected;
-                                                }
-                                                break L2capSessionExit::ChannelClosed;
-                                            }
-                                            SendL2capOutcome::Timeout => {
-                                                log::warn!("L2CAP send timed out; closing channel");
-                                                send_timeouts = send_timeouts.saturating_add(1);
-                                                if (send_timeouts >= 2
-                                                    && last_rx_cell.get().elapsed() >= Duration::from_secs(12))
-                                                    || !conn.is_connected()
-                                                {
-                                                    log::warn!("L2CAP stalled with no RX; disconnecting BLE to recover");
-                                                    conn.disconnect();
-                                                    break L2capSessionExit::BleDisconnected;
-                                                }
-                                                break L2capSessionExit::ChannelClosed;
-                                            }
-                                        }
-                                    }
-                                }
-                                _ = ci_tick.tick() => {
-                                    tel.rx_bytes = rx_bytes_total + rx_bytes_delta.load(Ordering::Relaxed);
-                                    tel.tx_bytes = tx_bytes_total;
-                                    let _ = telemetry_tx.send(tel.clone());
-                                    if !is_idle_ci && last_traffic_cell.get().elapsed() >= IDLE_CI_THRESHOLD {
-                                        is_idle_ci = true;
-                                        let _ = tokio::time::timeout(
-                                            Duration::from_secs(2),
-                                            conn.update_connection_params(&stack, &idle_params),
-                                        )
-                                        .await;
-                                        if !conn.is_connected() {
-                                            break L2capSessionExit::BleDisconnected;
-                                        }
-                                        log::debug!("BLE link idle -> switched to low-power 180-240ms CI");
+                                        break L2capSessionExit::ChannelClosed;
                                     }
                                 }
                             }
@@ -1094,8 +1232,13 @@ pub async fn run_ble_local(
 
                 match session_exit {
                     L2capSessionExit::Shutdown => return Ok(()),
-                    L2capSessionExit::BleDisconnected => break,
-                    L2capSessionExit::ChannelClosed => {}
+                    L2capSessionExit::BleDisconnected => {
+                        let _ = ai_ble_reset_tx.send(false).await;
+                        break;
+                    }
+                    L2capSessionExit::ChannelClosed => {
+                        let _ = ai_ble_reset_tx.send(false).await;
+                    }
                 }
             }
         }
@@ -1159,5 +1302,39 @@ mod tests {
         // 0x30 EncryptionKeyRefreshComplete: status 0x16 -> drop, status 0x00 -> keep
         assert!(should_drop_hci_event(&[0x30, 0x03, 0x16, 0x40, 0x00]));
         assert!(!should_drop_hci_event(&[0x30, 0x03, 0x00, 0x40, 0x00]));
+    }
+
+    #[test]
+    fn coalesces_prioritized_ai_and_net_frames_into_single_sdu() {
+        use crate::mux::FrameKind;
+        let (ai_tx, mut ai_rx) = mpsc::channel(16);
+        let (net_tx, mut net_rx) = mpsc::channel(16);
+
+        let f_net_small = Frame::tcp_window(1, 8192);
+        let f_ai_1 = Frame::new(FrameKind::AiAudioUp, 2, vec![0xAA; 200]);
+        let f_ai_2 = Frame::new(FrameKind::AiAudioUpEnd, 2, Vec::new());
+        let f_net_big = Frame::tcp_data(1, vec![0xBB; 900]);
+
+        net_tx.try_send(f_net_small.clone()).unwrap();
+        net_tx.try_send(f_net_big.clone()).unwrap();
+        ai_tx.try_send(f_ai_2.clone()).unwrap();
+
+        let mut staged = None;
+        let batch = collect_coalesced_batch(
+            f_ai_1.clone(),
+            980,
+            &mut ai_rx,
+            &mut net_rx,
+            &mut staged,
+        )
+        .expect("coalesce batch");
+
+        // f_ai_1 (205) + f_ai_2 (5) + f_net_small (9) = 219 <= 980; f_net_big (905) overflows into staged
+        assert_eq!(batch.len(), 205 + 5 + 9);
+        assert_eq!(staged, Some(f_net_big.clone()));
+
+        let mut dec = FrameDecoder::default();
+        let decoded = dec.push(&batch).expect("decode coalesced");
+        assert_eq!(decoded, vec![f_ai_1, f_ai_2, f_net_small]);
     }
 }

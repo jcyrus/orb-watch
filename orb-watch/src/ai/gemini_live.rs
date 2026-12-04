@@ -27,7 +27,7 @@ pub struct TurnOptions {
 /// then streams back `AiEvent` audio/transcript chunks until `TurnComplete`.
 pub async fn run_ptt_turn(
     cfg: &AiConfig,
-    audio_in_rx: mpsc::Receiver<Vec<u8>>,
+    audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
     run_ptt_turn_with_options(cfg, &TurnOptions::default(), audio_in_rx, events_tx).await
@@ -38,7 +38,7 @@ pub async fn run_ptt_turn(
 pub async fn run_ptt_turn_with_options(
     cfg: &AiConfig,
     opts: &TurnOptions,
-    mut audio_in_rx: mpsc::Receiver<Vec<u8>>,
+    mut audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
     if cfg.api_key.is_empty() || cfg.api_key.starts_with("REPLACE_") {

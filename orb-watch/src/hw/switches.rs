@@ -72,7 +72,7 @@ pub fn ble_status_label() -> &'static str {
     if !ble_is_enabled() {
         return "Off";
     }
-    let (connected, bonded) = read_ble_status(BLE_STATUS_PATH);
+    let (connected, bonded, _) = read_ble_status(BLE_STATUS_PATH);
     if connected {
         "Tethered"
     } else if bonded {

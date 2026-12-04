@@ -12,7 +12,7 @@ use crate::ai::gemini_live::TurnOptions;
 use crate::ai::AiEvent;
 use crate::apps::{AppId, DrawerState};
 use crate::config::{Config, DEFAULT_CONFIG_PATH};
-use crate::hw::audio::{MicCapture, SpeakerPlayer};
+use crate::hw::audio::{MicCapture, PlaybackMode, SpeakerPlayer};
 use crate::hw::fb::Framebuffer;
 use crate::hw::input::{spawn_input_watchers, InputEvent};
 use crate::hw::power::{
@@ -32,7 +32,7 @@ use crate::ui::translate::TranslateHit;
 use crate::ui::{wrap_text_px, AiPhase, ClockFace, RenderContext, Renderer, ScreenView};
 use anyhow::Result;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppOrigin {
@@ -46,16 +46,24 @@ enum ActiveTurnKind {
     Translate,
 }
 
+const MAX_TURN_MIC_BYTES: usize = 960_000; // 30s @ 16 kHz mono S16_LE
+
 struct TurnRuntime {
     ptt_mic: Option<MicCapture>,
-    ptt_audio_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ptt_audio_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     ptt_mic_rx: Option<mpsc::Receiver<hw::audio::MicChunk>>,
+    ptt_audio_bytes: usize,
     ai_events_rx: Option<mpsc::Receiver<AiEvent>>,
     ai_task: Option<tokio::task::JoinHandle<()>>,
     speaker: Option<SpeakerPlayer>,
+    speaker_done_rx: Option<oneshot::Receiver<()>>,
+    playback_mode: PlaybackMode,
     active_turn: Option<ActiveTurnKind>,
     silence_gate: Option<SilenceGate>,
     turn_got_audio: bool,
+    ai_turn_done: bool,
+    finish_was_translate: bool,
+    finish_got_audio: bool,
 }
 
 impl TurnRuntime {
@@ -64,18 +72,25 @@ impl TurnRuntime {
             ptt_mic: None,
             ptt_audio_tx: None,
             ptt_mic_rx: None,
+            ptt_audio_bytes: 0,
             ai_events_rx: None,
             ai_task: None,
             speaker: None,
+            speaker_done_rx: None,
+            playback_mode: PlaybackMode::default(),
             active_turn: None,
             silence_gate: None,
             turn_got_audio: false,
+            ai_turn_done: false,
+            finish_was_translate: false,
+            finish_got_audio: false,
         }
     }
 
     fn is_busy(&self) -> bool {
         self.ptt_mic.is_some()
             || self.speaker.is_some()
+            || self.speaker_done_rx.is_some()
             || self.ai_events_rx.is_some()
             || self.ai_task.is_some()
     }
@@ -89,6 +104,8 @@ impl TurnRuntime {
             self.ptt_mic_rx = None;
             self.ptt_audio_tx = None;
         }
+        self.ptt_audio_bytes = 0;
+        self.speaker_done_rx = None;
         if let Some(spk) = self.speaker.take() {
             spk.abort().await;
         }
@@ -99,6 +116,9 @@ impl TurnRuntime {
         self.active_turn = None;
         self.silence_gate = None;
         self.turn_got_audio = false;
+        self.ai_turn_done = false;
+        self.finish_was_translate = false;
+        self.finish_got_audio = false;
     }
 }
 
@@ -199,15 +219,19 @@ async fn main() -> Result<()> {
                     };
                     Some(now + Duration::from_millis(wait as u64))
                 }
+                ScreenView::Ai { phase, .. } if phase == AiPhase::Speaking => {
+                    Some(last_clock_draw + Duration::from_millis(125))
+                }
                 ScreenView::Ai { phase, .. } if phase != AiPhase::Error => {
                     Some(last_clock_draw + Duration::from_millis(50))
+                }
+                ScreenView::Translate if translator.phase == TranslatePhase::Speaking => {
+                    Some(last_clock_draw + Duration::from_millis(125))
                 }
                 ScreenView::Translate
                     if matches!(
                         translator.phase,
-                        TranslatePhase::Listening { .. }
-                            | TranslatePhase::Translating
-                            | TranslatePhase::Speaking
+                        TranslatePhase::Listening { .. } | TranslatePhase::Translating
                     ) =>
                 {
                     Some(last_clock_draw + Duration::from_millis(50))
@@ -507,9 +531,15 @@ async fn main() -> Result<()> {
                                 app_origin = AppOrigin::Drawer;
                                 match app {
                                     AppId::Translate => {
+                                        if !power.wifi_up && power.ble_up {
+                                            ai::ble_relay::warm_ble_link();
+                                        }
                                         view = ScreenView::Translate;
                                     }
                                     AppId::Assistant => {
+                                        if !power.wifi_up && power.ble_up {
+                                            ai::ble_relay::warm_ble_link();
+                                        }
                                         view = ScreenView::Transcript { scroll: 0 };
                                     }
                                     AppId::Timer => {
@@ -565,7 +595,16 @@ async fn main() -> Result<()> {
                                     TranslateHit::Center => {
                                         match translator.phase {
                                             TranslatePhase::Listening { tap_mode: true } => {
-                                                stop_mic_for_reply(&mut rt, &mut translator, &mut view, prefs.haptics_enabled).await;
+                                                let expect_voice = translator.output == TranslateOutput::Voice;
+                                                stop_mic_for_reply(
+                                                    &mut rt,
+                                                    &mut translator,
+                                                    &mut view,
+                                                    &cfg.audio.audio_ctl,
+                                                    expect_voice,
+                                                    prefs.haptics_enabled,
+                                                )
+                                                .await;
                                             }
                                             TranslatePhase::PickPair => {
                                                 translator.phase = TranslatePhase::Idle;
@@ -770,7 +809,17 @@ async fn main() -> Result<()> {
                     }
                     InputEvent::TopUp => {
                         if rt.ptt_mic.is_some() {
-                            stop_mic_for_reply(&mut rt, &mut translator, &mut view, prefs.haptics_enabled).await;
+                            let expect_voice = rt.active_turn != Some(ActiveTurnKind::Translate)
+                                || translator.output == TranslateOutput::Voice;
+                            stop_mic_for_reply(
+                                &mut rt,
+                                &mut translator,
+                                &mut view,
+                                &cfg.audio.audio_ctl,
+                                expect_voice,
+                                prefs.haptics_enabled,
+                            )
+                            .await;
                             dirty = true;
                         }
                     }
@@ -933,8 +982,11 @@ async fn main() -> Result<()> {
                         translator.rms = chunk.rms;
                         if let Some(gate) = rt.silence_gate.as_mut() {
                             for pcm in gate.push(chunk.pcm_16k_mono, chunk.rms) {
-                                if let Some(tx) = rt.ptt_audio_tx.as_ref() {
-                                    let _ = tx.try_send(pcm);
+                                if rt.ptt_audio_bytes + pcm.len() <= MAX_TURN_MIC_BYTES {
+                                    rt.ptt_audio_bytes += pcm.len();
+                                    if let Some(tx) = rt.ptt_audio_tx.as_ref() {
+                                        let _ = tx.send(pcm);
+                                    }
                                 }
                             }
                         }
@@ -943,8 +995,11 @@ async fn main() -> Result<()> {
                         if let ScreenView::Ai { rms, .. } = &mut view {
                             *rms = chunk.rms;
                         }
-                        if let Some(tx) = rt.ptt_audio_tx.as_ref() {
-                            let _ = tx.try_send(chunk.pcm_16k_mono);
+                        if rt.ptt_audio_bytes + chunk.pcm_16k_mono.len() <= MAX_TURN_MIC_BYTES {
+                            rt.ptt_audio_bytes += chunk.pcm_16k_mono.len();
+                            if let Some(tx) = rt.ptt_audio_tx.as_ref() {
+                                let _ = tx.send(chunk.pcm_16k_mono);
+                            }
                         }
                     }
                 }
@@ -968,15 +1023,15 @@ async fn main() -> Result<()> {
                             view = ScreenView::Ai { phase: AiPhase::Speaking, rms: 0.0, tick: anim_tick };
                         }
                         if rt.speaker.is_none() {
-                            match SpeakerPlayer::start(&cfg.audio.audio_ctl).await {
-                                Ok(spk) => rt.speaker = Some(spk),
-                                Err(e) => eprintln!("[audio] SpeakerPlayer::start failed: {e:#}"),
-                            }
+                            let (spk, done_rx) =
+                                SpeakerPlayer::start_async(cfg.audio.audio_ctl.clone(), rt.playback_mode);
+                            rt.speaker = Some(spk);
+                            rt.speaker_done_rx = Some(done_rx);
                         }
-                        if let Some(spk) = rt.speaker.as_mut() {
-                            if let Err(e) = spk.write_24k_mono(&pcm, volume).await {
-                                eprintln!("[audio] SpeakerPlayer write failed: {e:#}");
+                        if let Some(spk) = rt.speaker.as_ref() {
+                            if !spk.push_24k_mono(pcm, volume) {
                                 rt.speaker = None;
+                                rt.speaker_done_rx = None;
                             }
                         }
                         dirty = true;
@@ -990,35 +1045,41 @@ async fn main() -> Result<()> {
                         dirty = true;
                     }
                     AiEvent::TurnComplete => {
-                        if let Some(spk) = rt.speaker.take() {
-                            spk.finish().await;
-                        }
                         let got_audio = rt.turn_got_audio;
                         rt.ai_events_rx = None;
                         rt.ai_task = None;
                         rt.active_turn = None;
                         rt.silence_gate = None;
                         rt.turn_got_audio = false;
-                        sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
-                        if is_translate {
-                            translator.phase = TranslatePhase::Idle;
-                            translator.scroll = 0;
-                        } else if !last_reply.is_empty() {
-                            view = ScreenView::Transcript { scroll: 0 };
-                        } else if !got_audio {
-                            view = ScreenView::Clock(face);
-                            transient_banner = Some((
-                                "HOLD TO TALK".to_string(),
-                                Instant::now() + Duration::from_secs(3),
-                            ));
+                        if got_audio && rt.speaker.is_some() {
+                            if let Some(spk) = rt.speaker.as_ref() {
+                                spk.finish();
+                            }
+                            rt.ai_turn_done = true;
+                            rt.finish_was_translate = is_translate;
+                            rt.finish_got_audio = got_audio;
                         } else {
-                            view = ScreenView::Clock(face);
+                            rt.speaker_done_rx = None;
+                            if let Some(spk) = rt.speaker.take() {
+                                spk.abort().await;
+                            }
+                            sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
+                            finalize_turn_ui(
+                                is_translate,
+                                got_audio,
+                                &mut translator,
+                                &last_reply,
+                                &mut view,
+                                face,
+                                &mut transient_banner,
+                            );
                         }
                         dirty = true;
                     }
                     AiEvent::Error(err) => {
                         eprintln!("[ai] error: {err}");
+                        rt.speaker_done_rx = None;
                         if let Some(spk) = rt.speaker.take() {
                             spk.abort().await;
                         }
@@ -1027,6 +1088,7 @@ async fn main() -> Result<()> {
                         rt.active_turn = None;
                         rt.silence_gate = None;
                         rt.turn_got_audio = false;
+                        rt.ai_turn_done = false;
                         sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
                         if is_translate {
@@ -1041,6 +1103,34 @@ async fn main() -> Result<()> {
                         dirty = true;
                     }
                 }
+            }
+
+            _ = async {
+                match rt.speaker_done_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if rt.ai_turn_done => {
+                rt.speaker_done_rx = None;
+                rt.speaker = None;
+                rt.ai_turn_done = false;
+                let was_translate = rt.finish_was_translate;
+                let got_audio = rt.finish_got_audio;
+                rt.finish_was_translate = false;
+                rt.finish_got_audio = false;
+                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
+                finalize_turn_ui(
+                    was_translate,
+                    got_audio,
+                    &mut translator,
+                    &last_reply,
+                    &mut view,
+                    face,
+                    &mut transient_banner,
+                );
+                dirty = true;
             }
 
             _ = power_interval.tick() => {
@@ -1248,10 +1338,53 @@ fn return_view(origin: AppOrigin, face: ClockFace, drawer: &DrawerState) -> Scre
     }
 }
 
+fn finalize_turn_ui(
+    is_translate: bool,
+    got_audio: bool,
+    translator: &mut TranslatorState,
+    last_reply: &str,
+    view: &mut ScreenView,
+    face: ClockFace,
+    transient_banner: &mut Option<(String, Instant)>,
+) {
+    if is_translate {
+        translator.phase = TranslatePhase::Idle;
+        translator.scroll = 0;
+    } else if !last_reply.is_empty() {
+        *view = ScreenView::Transcript { scroll: 0 };
+    } else if !got_audio {
+        *view = ScreenView::Clock(face);
+        *transient_banner = Some((
+            "HOLD TO TALK".to_string(),
+            Instant::now() + Duration::from_secs(3),
+        ));
+    } else {
+        *view = ScreenView::Clock(face);
+    }
+}
+
+fn select_playback_mode(power: &PowerState, use_ble_relay: bool) -> PlaybackMode {
+    if power.wifi_up {
+        PlaybackMode::Streaming {
+            prebuffer_bytes: 7_200,
+        }
+    } else if use_ble_relay {
+        PlaybackMode::Streaming {
+            prebuffer_bytes: 16_800,
+        }
+    } else {
+        PlaybackMode::CollectThenPlay {
+            max_buffer_bytes: 240_000,
+        }
+    }
+}
+
 async fn stop_mic_for_reply(
     rt: &mut TurnRuntime,
     translator: &mut TranslatorState,
     view: &mut ScreenView,
+    audio_ctl_path: &str,
+    expect_voice: bool,
     haptics_enabled: bool,
 ) {
     if let Some(mic) = rt.ptt_mic.take() {
@@ -1259,6 +1392,11 @@ async fn stop_mic_for_reply(
         rt.ptt_mic_rx = None;
         rt.ptt_audio_tx = None; // drops sender -> triggers activityEnd or REST upload
         mic.stop().await;
+        if expect_voice && rt.speaker.is_none() {
+            let (spk, done_rx) = SpeakerPlayer::start_async(audio_ctl_path.to_string(), rt.playback_mode);
+            rt.speaker = Some(spk);
+            rt.speaker_done_rx = Some(done_rx);
+        }
         if rt.active_turn == Some(ActiveTurnKind::Translate) {
             translator.phase = TranslatePhase::Translating;
         } else {
@@ -1312,21 +1450,39 @@ async fn start_assistant_turn(
         return;
     }
 
+    if !power.wifi_up && power.ble_up {
+        ai::ble_relay::warm_ble_link();
+    }
+
     vibrate_ui_ms(25, haptics_enabled);
     last_reply.clear();
     rt.turn_got_audio = false;
+    rt.ptt_audio_bytes = 0;
     fb.set_brightness(cfg.display.wrist_brightness);
     sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
+    let use_ble_relay =
+        !power.wifi_up && power.ble_up && power.ble_l2cap_open && ai::ble_relay::relay_available();
+    rt.playback_mode = select_playback_mode(power, use_ble_relay);
+
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
-            let (audio_tx, audio_rx) = mpsc::channel(32);
+            let (audio_tx, audio_rx) = mpsc::unbounded_channel();
             let (ai_tx, ai_rx) = mpsc::channel(32);
             let ai_cfg = cfg.ai.clone();
 
             rt.ai_task = Some(tokio::spawn(async move {
                 let res = match ai_cfg.provider.as_str() {
                     "groq" => ai::groq::run_ptt_turn(&ai_cfg, audio_rx, ai_tx.clone()).await,
+                    _ if use_ble_relay => {
+                        ai::ble_relay::run_relay_live_turn(
+                            &ai_cfg,
+                            &TurnOptions::default(),
+                            audio_rx,
+                            ai_tx.clone(),
+                        )
+                        .await
+                    }
                     _ => ai::gemini_live::run_ptt_turn(&ai_cfg, audio_rx, ai_tx.clone()).await,
                 };
                 if let Err(e) = res {
@@ -1388,17 +1544,26 @@ async fn start_translate_turn(
         return;
     }
 
+    if !power.wifi_up && power.ble_up {
+        ai::ble_relay::warm_ble_link();
+    }
+
     vibrate_ui_ms(25, haptics_enabled);
     translator.last_text.clear();
     translator.scroll = 0;
     translator.error.clear();
     rt.turn_got_audio = false;
+    rt.ptt_audio_bytes = 0;
     fb.set_brightness(cfg.display.wrist_brightness);
     sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
+    let use_ble_relay =
+        !power.wifi_up && power.ble_up && power.ble_l2cap_open && ai::ble_relay::relay_available();
+    rt.playback_mode = select_playback_mode(power, use_ble_relay);
+
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
-            let (audio_tx, audio_rx) = mpsc::channel(32);
+            let (audio_tx, audio_rx) = mpsc::unbounded_channel();
             let (ai_tx, ai_rx) = mpsc::channel(32);
             let pair = translator.pair(&cfg.translator.pairs).clone();
             let output = translator.output;
@@ -1412,25 +1577,47 @@ async fn start_translate_turn(
                             system_prompt: Some(translate::voice_prompt(&pair)),
                             temperature: trans_cfg.live_temperature,
                         };
-                        ai::gemini_live::run_ptt_turn_with_options(
-                            &ai_cfg,
-                            &opts,
-                            audio_rx,
-                            ai_tx.clone(),
-                        )
-                        .await
+                        if use_ble_relay {
+                            ai::ble_relay::run_relay_live_turn(
+                                &ai_cfg,
+                                &opts,
+                                audio_rx,
+                                ai_tx.clone(),
+                            )
+                            .await
+                        } else {
+                            ai::gemini_live::run_ptt_turn_with_options(
+                                &ai_cfg,
+                                &opts,
+                                audio_rx,
+                                ai_tx.clone(),
+                            )
+                            .await
+                        }
                     }
                     TranslateOutput::Text => {
                         let prompt = translate::text_prompt(&pair);
-                        ai::gemini_rest::run_audio_to_text_turn(
-                            &ai_cfg.api_key,
-                            &trans_cfg.text_model,
-                            &prompt,
-                            trans_cfg.temperature,
-                            audio_rx,
-                            ai_tx.clone(),
-                        )
-                        .await
+                        if use_ble_relay {
+                            ai::ble_relay::run_relay_rest_text_turn(
+                                &ai_cfg.api_key,
+                                &trans_cfg.text_model,
+                                &prompt,
+                                trans_cfg.temperature,
+                                audio_rx,
+                                ai_tx.clone(),
+                            )
+                            .await
+                        } else {
+                            ai::gemini_rest::run_audio_to_text_turn(
+                                &ai_cfg.api_key,
+                                &trans_cfg.text_model,
+                                &prompt,
+                                trans_cfg.temperature,
+                                audio_rx,
+                                ai_tx.clone(),
+                            )
+                            .await
+                        }
                     }
                 };
                 if let Err(e) = res {

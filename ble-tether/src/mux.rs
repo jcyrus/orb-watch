@@ -27,6 +27,13 @@ pub enum FrameKind {
     DnsResp = 0x13,
     Ping = 0x20,
     Pong = 0x21,
+    AiWarm = 0x30,
+    AiStart = 0x31,
+    AiAudioUp = 0x32,
+    AiAudioUpEnd = 0x33,
+    AiAudioDown = 0x34,
+    AiTranscript = 0x35,
+    AiEnd = 0x36,
 }
 
 impl FrameKind {
@@ -44,8 +51,28 @@ impl FrameKind {
             0x13 => Ok(Self::DnsResp),
             0x20 => Ok(Self::Ping),
             0x21 => Ok(Self::Pong),
+            0x30 => Ok(Self::AiWarm),
+            0x31 => Ok(Self::AiStart),
+            0x32 => Ok(Self::AiAudioUp),
+            0x33 => Ok(Self::AiAudioUpEnd),
+            0x34 => Ok(Self::AiAudioDown),
+            0x35 => Ok(Self::AiTranscript),
+            0x36 => Ok(Self::AiEnd),
             _ => bail!("unknown mux frame kind {v:#04x}"),
         }
+    }
+
+    pub fn is_ai(self) -> bool {
+        matches!(
+            self,
+            Self::AiWarm
+                | Self::AiStart
+                | Self::AiAudioUp
+                | Self::AiAudioUpEnd
+                | Self::AiAudioDown
+                | Self::AiTranscript
+                | Self::AiEnd
+        )
     }
 }
 
@@ -118,6 +145,22 @@ impl Frame {
         payload.extend_from_slice(&seq.to_le_bytes());
         payload.push(battery_pct);
         Self::new(FrameKind::Pong, 0, payload)
+    }
+
+    pub fn ai_warm() -> Self {
+        Self::new(FrameKind::AiWarm, 0, Vec::new())
+    }
+
+    pub fn ai_end(stream_id: u16, status: u8, msg: &str) -> Self {
+        let mut payload = Vec::with_capacity(1 + msg.len().min(MAX_PAYLOAD_LEN - 1));
+        payload.push(status);
+        let max_msg = MAX_PAYLOAD_LEN - 1;
+        let mut end = msg.len().min(max_msg);
+        while !msg.is_char_boundary(end) {
+            end -= 1;
+        }
+        payload.extend_from_slice(&msg.as_bytes()[..end]);
+        Self::new(FrameKind::AiEnd, stream_id, payload)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -310,5 +353,30 @@ mod tests {
         assert_eq!(fw.note_local_consumed(4096), None);
         assert_eq!(fw.note_local_consumed(4096), Some(8192));
         assert_eq!(fw.local_consumed_pending, 0);
+    }
+
+    #[test]
+    fn ai_frame_kinds_round_trip_and_classify() {
+        let frames = vec![
+            Frame::ai_warm(),
+            Frame::new(FrameKind::AiStart, 3, b"\x01{\"mode\":\"live\"}".to_vec()),
+            Frame::new(FrameKind::AiAudioUp, 3, vec![1, 2, 3, 4]),
+            Frame::new(FrameKind::AiAudioUpEnd, 3, Vec::new()),
+            Frame::new(FrameKind::AiAudioDown, 3, vec![5, 6, 7, 8]),
+            Frame::new(FrameKind::AiTranscript, 3, b"Xin chao".to_vec()),
+            Frame::ai_end(3, 1, "BLE link dropped"),
+        ];
+
+        let mut wire = Vec::new();
+        for f in &frames {
+            assert!(f.kind.is_ai());
+            wire.extend_from_slice(&f.encode().expect("encode ai frame"));
+        }
+        assert!(!FrameKind::TcpData.is_ai());
+        assert!(!FrameKind::Ping.is_ai());
+
+        let mut dec = FrameDecoder::default();
+        let decoded = dec.push(&wire).expect("decode ai frames");
+        assert_eq!(decoded, frames);
     }
 }
