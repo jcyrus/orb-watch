@@ -3,7 +3,7 @@ use crate::{
     hw::{
         power::PowerState,
         switches::{
-            ble_is_enabled, ble_status_label, deep_idle_enabled, dropbear_running,
+            apply_aod_hlpm, ble_is_enabled, ble_status_label, deep_idle_enabled, dropbear_running,
             gps_hub_enabled, gps_status_label, nfc_enabled, nfc_status_label, set_ble_enabled,
             set_deep_idle_enabled, set_gps_hub_enabled, set_nfc_enabled, set_suspend_ram_enabled,
             ssh_always_on, suspend_ram_enabled, toggle_power_saver, wlan_ip_label,
@@ -54,6 +54,10 @@ pub struct SavedPrefs {
     #[serde(default = "default_true")]
     pub auto_idle_enabled: bool,
     #[serde(default)]
+    pub aod_enabled: bool,
+    #[serde(default)]
+    pub aod_hlpm: bool,
+    #[serde(default)]
     pub power_saver: Option<PowerSaverSnapshot>,
 }
 
@@ -63,6 +67,8 @@ pub struct RuntimePrefs {
     pub translate_voice: bool,
     pub haptics_enabled: bool,
     pub auto_idle_enabled: bool,
+    pub aod_enabled: bool,
+    pub aod_hlpm: bool,
     pub power_saver: Option<PowerSaverSnapshot>,
 }
 
@@ -73,6 +79,8 @@ impl RuntimePrefs {
             translate_voice,
             haptics_enabled: true,
             auto_idle_enabled: c.idle.enabled,
+            aod_enabled: c.display.aod_enabled,
+            aod_hlpm: c.display.aod_hlpm,
             power_saver: None,
         }
     }
@@ -92,6 +100,8 @@ fn parse_prefs_str(raw: &str) -> Option<SavedPrefs> {
             wrist_sleep_secs: 10,
             haptics_enabled: true,
             auto_idle_enabled: true,
+            aod_enabled: false,
+            aod_hlpm: false,
             power_saver: None,
         });
     }
@@ -110,6 +120,8 @@ pub fn load(c: &mut Config) -> RuntimePrefs {
             prefs.translate_voice = p.translate_voice;
             prefs.haptics_enabled = p.haptics_enabled;
             prefs.auto_idle_enabled = p.auto_idle_enabled;
+            prefs.aod_enabled = p.aod_enabled;
+            prefs.aod_hlpm = p.aod_hlpm;
             prefs.power_saver = p.power_saver;
         }
     }
@@ -126,6 +138,8 @@ pub fn save_prefs(c: &Config, prefs: &RuntimePrefs) -> bool {
         wrist_sleep_secs: c.display.wrist_sleep_secs,
         haptics_enabled: prefs.haptics_enabled,
         auto_idle_enabled: prefs.auto_idle_enabled,
+        aod_enabled: prefs.aod_enabled,
+        aod_hlpm: prefs.aod_hlpm,
         power_saver: prefs.power_saver.clone(),
     };
     let Ok(data) = serde_json::to_string(&payload) else {
@@ -430,7 +444,7 @@ impl Menu {
         match self.page {
             Page::Home => 6,
             Page::Hardware => 11,
-            Page::Display => 3,
+            Page::Display => 4,
             Page::Bluetooth => 2,
             Page::System => 3,
             Page::Networks => self.networks.len() + 1,
@@ -460,7 +474,7 @@ impl Menu {
                 self.cursor = (self.cursor as i32 + step).rem_euclid(97) as usize;
             }
             Page::HardwareInfo(_) => {
-                let max_scroll = 6;
+                let max_scroll = 7;
                 self.cursor = (self.cursor as i32 + step).clamp(0, max_scroll) as usize;
             }
             Page::Dial { kind, .. } => match kind {
@@ -562,7 +576,11 @@ impl Menu {
                         },
                         SettingsRow {
                             title: "Display".into(),
-                            subtitle: format!("{disp_pct}% · {}s", c.display.wrist_sleep_secs),
+                            subtitle: if prefs.aod_enabled {
+                                format!("{disp_pct}% · AOD")
+                            } else {
+                                format!("{disp_pct}% · {}s", c.display.wrist_sleep_secs)
+                            },
                             control: RowControl::Chevron,
                         },
                         SettingsRow {
@@ -716,6 +734,13 @@ impl Menu {
             Page::Display => {
                 let wrist_pct = (c.display.wrist_brightness * 100 + 127) / 255;
                 let dock_pct = (c.display.dock_brightness * 100 + 127) / 255;
+                let (aod_val, aod_sub) = if !prefs.aod_enabled {
+                    ("Off", "Screen sleeps")
+                } else if prefs.aod_hlpm {
+                    ("HLPM", "5-nit (Exp.)")
+                } else {
+                    ("Clean", "Crisp dim Doze")
+                };
                 SettingsView::List {
                     section: "DISPLAY".into(),
                     items: vec![
@@ -733,6 +758,11 @@ impl Menu {
                             title: "Screen Timeout".into(),
                             subtitle: "Wrist auto-sleep".into(),
                             control: RowControl::Value(format!("{}s", c.display.wrist_sleep_secs)),
+                        },
+                        SettingsRow {
+                            title: "Always-On".into(),
+                            subtitle: aod_sub.into(),
+                            control: RowControl::Value(aod_val.into()),
                         },
                     ],
                     selected: self.cursor,
@@ -806,10 +836,18 @@ impl Menu {
                     Some(ma) => format!("{ma} mA"),
                     None => "N/A".into(),
                 };
+                let display_mode = if prefs.aod_enabled && prefs.aod_hlpm {
+                    "AOD (HLPM)"
+                } else if prefs.aod_enabled {
+                    "AOD (Doze)"
+                } else {
+                    "Screen Off"
+                };
                 let rows = vec![
                     ("Battery".into(), bat),
                     ("Current".into(), current_label),
                     ("Idle".into(), idle_label.into()),
+                    ("Display".into(), display_mode.into()),
                     ("RAM Sleeps".into(), power.ram_sleeps.to_string()),
                     ("NFC".into(), nfc_status_label().into()),
                     ("GPS / Hub".into(), gps_status_label().into()),
@@ -1057,27 +1095,44 @@ impl Menu {
                     ActionOutcome::None
                 }
             },
-            Page::Display => {
-                let kind = match self.cursor {
-                    0 => {
-                        self.value = c.display.wrist_brightness as i32;
-                        DialKind::WristBrightness
-                    }
-                    1 => {
-                        self.value = c.display.dock_brightness as i32;
-                        DialKind::DockBrightness
-                    }
-                    _ => {
-                        self.value = closest_sleep_choice(c.display.wrist_sleep_secs) as i32;
-                        DialKind::ScreenTimeout
-                    }
-                };
-                self.page = Page::Dial {
-                    kind,
-                    from_shade: false,
-                };
-                ActionOutcome::None
-            }
+            Page::Display => match self.cursor {
+                0 => {
+                    self.value = c.display.wrist_brightness as i32;
+                    self.page = Page::Dial {
+                        kind: DialKind::WristBrightness,
+                        from_shade: false,
+                    };
+                    ActionOutcome::None
+                }
+                1 => {
+                    self.value = c.display.dock_brightness as i32;
+                    self.page = Page::Dial {
+                        kind: DialKind::DockBrightness,
+                        from_shade: false,
+                    };
+                    ActionOutcome::None
+                }
+                2 => {
+                    self.value = closest_sleep_choice(c.display.wrist_sleep_secs) as i32;
+                    self.page = Page::Dial {
+                        kind: DialKind::ScreenTimeout,
+                        from_shade: false,
+                    };
+                    ActionOutcome::None
+                }
+                _ => {
+                    let (enabled, hlpm) = match (prefs.aod_enabled, prefs.aod_hlpm) {
+                        (false, _) => (true, false),
+                        (true, false) => (true, true),
+                        (true, true) => (false, false),
+                    };
+                    prefs.aod_enabled = enabled;
+                    prefs.aod_hlpm = hlpm;
+                    apply_aod_hlpm(prefs.aod_hlpm);
+                    save_prefs(c, prefs);
+                    ActionOutcome::Toggled
+                }
+            },
             Page::Bluetooth => {
                 if self.cursor == 0 {
                     let target = !ble_is_enabled();
@@ -1328,6 +1383,8 @@ mod tests {
             wrist_sleep_secs: 5,
             haptics_enabled: false,
             auto_idle_enabled: false,
+            aod_enabled: true,
+            aod_hlpm: true,
             power_saver: Some(PowerSaverSnapshot {
                 wifi_enabled: true,
                 ble_enabled: true,
@@ -1466,5 +1523,95 @@ mod tests {
         }
         assert!(!menu.back());
         assert!(matches!(menu.page, Page::Home));
+    }
+
+    #[test]
+    fn display_aod_and_hlpm_toggles_update_prefs_and_labels() {
+        let mut menu = Menu::default();
+        let mut cfg = Config::default();
+        let mut prefs = RuntimePrefs::from_config(&cfg, 0, true);
+        let power = PowerState::default();
+        let (tx, _) = mpsc::unbounded_channel();
+
+        assert!(!prefs.aod_enabled);
+        assert!(!prefs.aod_hlpm);
+
+        // Home -> Display (index 3)
+        menu.turn(1); // 1: Wi-Fi
+        menu.turn(1); // 2: Bluetooth
+        menu.turn(1); // 3: Display
+        menu.tap(&mut cfg, &mut prefs, tx.clone());
+        assert!(matches!(menu.page, Page::Display));
+
+        // Row 3: Always-On cycles Off -> Clean -> HLPM -> Off
+        menu.turn(1); // 1: Dock Brightness
+        menu.turn(1); // 2: Screen Timeout
+        menu.turn(1); // 3: Always-On
+        match menu.view(&cfg, &prefs, &power) {
+            SettingsView::List { items, selected, .. } => {
+                assert_eq!(items.len(), 4);
+                assert_eq!(items[selected].title, "Always-On");
+                assert_eq!(items[selected].subtitle, "Screen sleeps");
+                assert!(matches!(&items[selected].control, RowControl::Value(v) if v == "Off"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        // Tap 1: Off -> Clean
+        assert_eq!(
+            menu.tap(&mut cfg, &mut prefs, tx.clone()),
+            ActionOutcome::Toggled
+        );
+        assert!(prefs.aod_enabled);
+        assert!(!prefs.aod_hlpm);
+        match menu.view(&cfg, &prefs, &power) {
+            SettingsView::List { items, selected, .. } => {
+                assert_eq!(items[selected].subtitle, "Crisp dim Doze");
+                assert!(matches!(&items[selected].control, RowControl::Value(v) if v == "Clean"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        // Tap 2: Clean -> HLPM
+        assert_eq!(
+            menu.tap(&mut cfg, &mut prefs, tx.clone()),
+            ActionOutcome::Toggled
+        );
+        assert!(prefs.aod_enabled);
+        assert!(prefs.aod_hlpm);
+        match menu.view(&cfg, &prefs, &power) {
+            SettingsView::List { items, selected, .. } => {
+                assert_eq!(items[selected].subtitle, "5-nit (Exp.)");
+                assert!(matches!(&items[selected].control, RowControl::Value(v) if v == "HLPM"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        assert!(!menu.back());
+        match menu.view(&cfg, &prefs, &power) {
+            SettingsView::List { items, .. } => {
+                assert!(items[3].subtitle.ends_with("· AOD"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+
+        // Re-enter Display and Tap 3: HLPM -> Off
+        menu.tap(&mut cfg, &mut prefs, tx.clone());
+        for _ in 0..3 {
+            menu.turn(1);
+        }
+        assert_eq!(
+            menu.tap(&mut cfg, &mut prefs, tx),
+            ActionOutcome::Toggled
+        );
+        assert!(!prefs.aod_enabled);
+        assert!(!prefs.aod_hlpm);
+        assert!(!menu.back());
+        match menu.view(&cfg, &prefs, &power) {
+            SettingsView::List { items, .. } => {
+                assert!(items[3].subtitle.ends_with("· 10s"));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
     }
 }

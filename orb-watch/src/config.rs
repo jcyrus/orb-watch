@@ -51,6 +51,14 @@ pub struct DisplayConfig {
     pub fallback_font_path: String,
     /// Medium-weight font for watchface numerals and labels (empty = use `font_path`).
     pub medium_font_path: String,
+    /// Enable ultra-sparse Always-On Display (AOD) on the wrist (opt-in).
+    pub aod_enabled: bool,
+    /// Use experimental hardware 5-nit HLPM (`r800_hlpm=1`) instead of clean Doze-Suspend level 0.
+    pub aod_hlpm: bool,
+    /// Auto-disable Wrist AOD at or below this battery percentage.
+    pub aod_min_battery_pct: u8,
+    /// Enter `DOZE_SUSPEND` automatically when docked and dimmed (`dock_brightness <= 35`).
+    pub dock_doze_enabled: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,6 +148,10 @@ impl Default for DisplayConfig {
             font_path: "/etc/orb-watch/font.ttf".to_string(),
             fallback_font_path: "/etc/orb-watch/font-fallback.ttf".to_string(),
             medium_font_path: "/usr/share/fonts/inter/Inter-Medium.otf".to_string(),
+            aod_enabled: false,
+            aod_hlpm: false,
+            aod_min_battery_pct: 15,
+            dock_doze_enabled: true,
         }
     }
 }
@@ -306,5 +318,31 @@ update_mode_timeout_secs = 600
         assert_eq!(cfg2.idle.suspend_secs, 120);
         assert!(cfg2.idle.suspend_full_pd_off);
         assert_eq!(cfg2.idle.update_mode_timeout_secs, 600);
+    }
+
+    #[test]
+    fn display_aod_fields_default_on_legacy_and_parse_overrides() {
+        let legacy = r#"
+[display]
+wrist_sleep_secs = 12
+"#;
+        let cfg = Config::from_toml_str(legacy).expect("parse legacy display");
+        assert!(!cfg.display.aod_enabled);
+        assert!(!cfg.display.aod_hlpm);
+        assert_eq!(cfg.display.aod_min_battery_pct, 15);
+        assert!(cfg.display.dock_doze_enabled);
+
+        let custom = r#"
+[display]
+aod_enabled = true
+aod_hlpm = true
+aod_min_battery_pct = 20
+dock_doze_enabled = false
+"#;
+        let cfg2 = Config::from_toml_str(custom).expect("parse custom display aod");
+        assert!(cfg2.display.aod_enabled);
+        assert!(cfg2.display.aod_hlpm);
+        assert_eq!(cfg2.display.aod_min_battery_pct, 20);
+        assert!(!cfg2.display.dock_doze_enabled);
     }
 }

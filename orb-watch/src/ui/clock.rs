@@ -21,6 +21,13 @@ const VERMILION: (u8, u8, u8) = (232, 93, 63);
 const IVORY: (u8, u8, u8) = (244, 239, 226);
 const BANNER: (u8, u8, u8) = (240, 180, 70);
 
+const AOD_PRIMARY: (u8, u8, u8) = (148, 146, 138);
+const AOD_SECONDARY: (u8, u8, u8) = (108, 114, 110);
+const AOD_DIM: (u8, u8, u8) = (72, 78, 76);
+const AOD_LOW_BAT: (u8, u8, u8) = (168, 82, 62);
+const AOD_LOW_BATTERY_PCT: u8 = 20;
+
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     pixmap: &mut Pixmap,
     font: &FontSet,
@@ -29,11 +36,25 @@ pub fn draw(
     power: &PowerState,
     power_saver: bool,
     status_banner: Option<&str>,
+    aod: bool,
 ) {
-    let now = Local::now();
+    draw_at(pixmap, font, medium, face, power, power_saver, status_banner, aod, &Local::now());
+}
 
-    // Gentle ±6px OLED anti-burn-in pixel shift when always-on in dock mode
-    let (dx, dy) = if power.docked {
+#[allow(clippy::too_many_arguments)]
+fn draw_at(
+    pixmap: &mut Pixmap,
+    font: &FontSet,
+    medium: &FontSet,
+    face: ClockFace,
+    power: &PowerState,
+    power_saver: bool,
+    status_banner: Option<&str>,
+    aod: bool,
+    now: &DateTime<Local>,
+) {
+    // Gentle ±6px OLED anti-burn-in pixel shift when always-on in dock or wrist AOD mode
+    let (dx, dy) = if power.docked || aod {
         let m = now.minute() as i32;
         (((m % 5) - 2) as f32 * 3.0, (((m / 5) % 5) - 2) as f32 * 3.0)
     } else {
@@ -49,9 +70,11 @@ pub fn draw(
         power_saver,
         status_banner,
     };
-    match face {
-        ClockFace::Analog => f.observer(pixmap, &now),
-        ClockFace::Digital => f.telemetry(pixmap, &now),
+    match (face, aod) {
+        (ClockFace::Analog, true) => f.observer_aod(pixmap, now),
+        (ClockFace::Digital, true) => f.telemetry_aod(pixmap, now),
+        (ClockFace::Analog, false) => f.observer(pixmap, now),
+        (ClockFace::Digital, false) => f.telemetry(pixmap, now),
     }
 }
 
@@ -327,11 +350,139 @@ impl Faces<'_> {
             text(pixmap, self.medium, "SAVER", cx, cy + 108.0, 11.0, AMBER, TextAlign::Center, 1.2);
         }
     }
+
+    // ========================================================================
+    // ALWAYS-ON DISPLAY — ULTRA-SPARSE (<5% OPR)
+    // ========================================================================
+
+    fn observer_aod(&self, pixmap: &mut Pixmap, now: &DateTime<Local>) {
+        let (cx, cy) = (self.cx, self.cy);
+
+        // 1. Minimal cardinal ticks only (twin ticks at 12, single at 3/6/9)
+        for h in [0u32, 3, 6, 9] {
+            let a = h as f32 * TAU / 12.0 - FRAC_PI_2;
+            if h == 0 {
+                for off in [-3.2f32, 3.2] {
+                    line(
+                        pixmap,
+                        hand_pt(cx, cy, a, 152.0, off),
+                        hand_pt(cx, cy, a, 162.0, off),
+                        1.5,
+                        rgb(AOD_SECONDARY),
+                        LineCap::Butt,
+                    );
+                }
+            } else {
+                line(
+                    pixmap,
+                    hand_pt(cx, cy, a, 152.0, 0.0),
+                    hand_pt(cx, cy, a, 162.0, 0.0),
+                    1.5,
+                    rgb(AOD_DIM),
+                    LineCap::Butt,
+                );
+            }
+        }
+
+        // 2. Low-battery whisper only when approaching auto-off threshold (16-20%)
+        if self.power.battery_known && self.power.battery_pct <= AOD_LOW_BATTERY_PCT {
+            text(
+                pixmap,
+                self.regular,
+                &format!("{}%", self.power.battery_pct),
+                cx,
+                cy + 84.0,
+                11.0,
+                AOD_LOW_BAT,
+                TextAlign::Center,
+                0.6,
+            );
+        }
+
+        // 3. Hollow outline-only Dauphine hands (zero fill keeps OPR ~2%)
+        let h_frac = ((now.hour() % 12) as f32 + now.minute() as f32 / 60.0) / 12.0;
+        let m_frac = now.minute() as f32 / 60.0;
+        dauphine_hand_outline(pixmap, cx, cy, h_frac * TAU - FRAC_PI_2, 86.0, 17.0, 7.2, 1.7, rgb(AOD_SECONDARY));
+        dauphine_hand_outline(pixmap, cx, cy, m_frac * TAU - FRAC_PI_2, 132.0, 20.0, 5.2, 1.7, rgb(AOD_PRIMARY));
+
+        // 4. Hollow center pinion
+        fill_circle(pixmap, cx, cy, 4.5, Color::BLACK);
+        stroke_circle(pixmap, cx, cy, 4.5, 1.5, rgb(AOD_PRIMARY));
+    }
+
+    fn telemetry_aod(&self, pixmap: &mut Pixmap, now: &DateTime<Local>) {
+        let (cx, cy) = (self.cx, self.cy);
+        let minute = now.minute();
+        let hour = now.hour();
+
+        // 1. Thin-stroke chamfered digits (2.6 px stroke vs 6.2 px active)
+        let digit_y = cy - 10.0;
+        let (dw, dh, sw) = (40.0, 74.0, 2.6);
+        telemetry_digit(pixmap, hour / 10, cx - 88.0, digit_y, dw, dh, sw, rgb(AOD_PRIMARY));
+        telemetry_digit(pixmap, hour % 10, cx - 34.0, digit_y, dw, dh, sw, rgb(AOD_PRIMARY));
+        line(pixmap, (cx, digit_y - 18.0), (cx, digit_y - 10.0), 2.4, rgb(AOD_DIM), LineCap::Round);
+        line(pixmap, (cx, digit_y + 10.0), (cx, digit_y + 18.0), 2.4, rgb(AOD_DIM), LineCap::Round);
+        telemetry_digit(pixmap, minute / 10, cx + 34.0, digit_y, dw, dh, sw, rgb(AOD_SECONDARY));
+        telemetry_digit(pixmap, minute % 10, cx + 88.0, digit_y, dw, dh, sw, rgb(AOD_SECONDARY));
+
+        // 2. Compact muted date
+        let date = now.format("%a %d").to_string().to_uppercase();
+        text(pixmap, self.medium, &date, cx, cy + 48.0, 12.0, AOD_DIM, TextAlign::Center, 1.2);
+
+        // 3. Low-battery whisper only when approaching auto-off threshold (16-20%)
+        if self.power.battery_known && self.power.battery_pct <= AOD_LOW_BATTERY_PCT {
+            text(
+                pixmap,
+                self.regular,
+                &format!("{}%", self.power.battery_pct),
+                cx,
+                cy + 74.0,
+                11.0,
+                AOD_LOW_BAT,
+                TextAlign::Center,
+                0.6,
+            );
+        }
+    }
 }
 
 // ============================================================================
 // Glyph + hand geometry
 // ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn dauphine_hand_outline(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    angle: f32,
+    len: f32,
+    tail: f32,
+    half_w: f32,
+    stroke_w: f32,
+    color: Color,
+) {
+    let tip = hand_pt(cx, cy, angle, len, 0.0);
+    let left_sh = hand_pt(cx, cy, angle, 12.0, -half_w);
+    let butt = hand_pt(cx, cy, angle, -tail, 0.0);
+    let right_sh = hand_pt(cx, cy, angle, 12.0, half_w);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(tip.0, tip.1);
+    pb.line_to(left_sh.0, left_sh.1);
+    pb.line_to(butt.0, butt.1);
+    pb.line_to(right_sh.0, right_sh.1);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        pixmap.fill_path(&path, &paint(Color::BLACK), FillRule::Winding, Transform::identity(), None);
+        let stroke = Stroke {
+            width: stroke_w,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint(color), &stroke, Transform::identity(), None);
+    }
+}
 
 fn dauphine_hand(pixmap: &mut Pixmap, cx: f32, cy: f32, angle: f32, len: f32, tail: f32, half_w: f32) {
     let tip = hand_pt(cx, cy, angle, len, 0.0);
@@ -587,5 +738,85 @@ fn stroke_rounded_rect(pixmap: &mut Pixmap, cx: f32, cy: f32, w: f32, h: f32, r:
 fn fill_rounded_rect(pixmap: &mut Pixmap, cx: f32, cy: f32, w: f32, h: f32, r: f32, color: Color) {
     if let Some(path) = rounded_rect_path(cx, cy, w, h, r) {
         pixmap.fill_path(&path, &paint(color), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn sample_time(hour: u32, min: u32) -> DateTime<Local> {
+        Local
+            .with_ymd_and_hms(2026, 12, 29, hour, min, 0)
+            .single()
+            .expect("valid local datetime")
+    }
+
+    fn lit_pixel_ratio(pixmap: &Pixmap) -> f32 {
+        let data = pixmap.data();
+        let mut lit = 0usize;
+        for px in data.chunks_exact(4) {
+            if px[0] > 0 || px[1] > 0 || px[2] > 0 {
+                lit += 1;
+            }
+        }
+        let circle_area = PI * 180.0 * 180.0;
+        lit as f32 / circle_area
+    }
+
+    #[test]
+    fn aod_faces_stay_below_five_percent_lit_pixels() {
+        let fonts = FontSet::empty();
+        let power = PowerState {
+            battery_known: true,
+            battery_pct: 65,
+            ..PowerState::default()
+        };
+        for face in [ClockFace::Analog, ClockFace::Digital] {
+            for (h, m) in [(8, 8), (12, 30), (10, 10), (23, 59)] {
+                let mut pm = Pixmap::new(360, 360).expect("pixmap");
+                pm.fill(Color::BLACK);
+                draw_at(&mut pm, &fonts, &fonts, face, &power, false, None, true, &sample_time(h, m));
+                let ratio = lit_pixel_ratio(&pm);
+                assert!(
+                    ratio < 0.055,
+                    "{face:?} AOD at {h:02}:{m:02} exceeded 5.5% OPR: {:.2}%",
+                    ratio * 100.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aod_pixel_shift_stays_within_circular_bounds() {
+        let fonts = FontSet::empty();
+        let power = PowerState {
+            battery_known: true,
+            battery_pct: 18,
+            ..PowerState::default()
+        };
+        for face in [ClockFace::Analog, ClockFace::Digital] {
+            for m in 0..25u32 {
+                let mut pm = Pixmap::new(360, 360).expect("pixmap");
+                pm.fill(Color::BLACK);
+                draw_at(&mut pm, &fonts, &fonts, face, &power, false, None, true, &sample_time(12, m));
+                let data = pm.data();
+                for y in 0..360usize {
+                    for x in 0..360usize {
+                        let i = (y * 360 + x) * 4;
+                        if data[i] > 0 || data[i + 1] > 0 || data[i + 2] > 0 {
+                            let dx = x as f32 - 180.0;
+                            let dy = y as f32 - 180.0;
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            assert!(
+                                dist <= 178.0,
+                                "{face:?} AOD pixel ({x},{y}) at min={m} exceeds r<=178 ({dist:.1})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

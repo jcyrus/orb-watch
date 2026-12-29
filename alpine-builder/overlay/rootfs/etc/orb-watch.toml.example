@@ -9,6 +9,10 @@ default_face = "digital"   # "digital" | "analog"
 font_path = "/etc/orb-watch/font.ttf"
 fallback_font_path = "/etc/orb-watch/font-fallback.ttf"  # Optional Noto CJK/Thai/Arabic TTF
 medium_font_path = "/usr/share/fonts/inter/Inter-Medium.otf"  # Watchface numerals/labels; "" = use font_path
+aod_enabled = false        # Opt-in ultra-sparse Wrist Always-On Display (DOZE_SUSPEND)
+aod_hlpm = false           # Experimental 5-nit hardware HLPM (false = clean Doze level 0)
+aod_min_battery_pct = 15   # Auto-off Wrist AOD at or below this battery percentage
+dock_doze_enabled = true   # Use DOZE_SUSPEND on dimmed dock (dock_brightness <= 35)
 
 [audio]
 speaker_volume = 0.85      # 0.0..1.5 software gain applied before aplay

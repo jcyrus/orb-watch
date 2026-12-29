@@ -16,11 +16,23 @@ const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
 const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
 const FBIOPAN_DISPLAY: libc::c_ulong = 0x4606;
 const FBIOBLANK: libc::c_ulong = 0x4611;
+const S3CFB_POWER_MODE: libc::c_ulong = 0x4004_46DF; // _IOW('F', 223, u32)
 
 const FB_BLANK_UNBLANK: libc::c_int = 0;
 const FB_BLANK_POWERDOWN: libc::c_int = 4;
 
+const DISP_PWR_DOZE: u32 = 1;
+const DISP_PWR_DOZE_SUSPEND: u32 = 3;
+
 const BACKLIGHT_PATH: &str = "/sys/class/backlight/exynos_panel/brightness";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayPower {
+    Off,
+    Doze,
+    DozeSuspend,
+    On,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -57,7 +69,8 @@ pub struct Framebuffer {
     mmap: MmapMut,
     var: FbVarScreeninfo,
     line_px: usize,
-    screen_on: bool,
+    power: DisplayPower,
+    doze_supported: bool,
 }
 
 impl Framebuffer {
@@ -105,30 +118,113 @@ impl Framebuffer {
             mmap,
             var,
             line_px,
-            screen_on: false,
+            power: DisplayPower::Off,
+            doze_supported: true,
         };
         fb.set_power(true)?;
         Ok(fb)
     }
 
+    pub fn power(&self) -> DisplayPower {
+        self.power
+    }
+
+    /// True when the display has visible content (`On`, `Doze`, or `DozeSuspend`).
     pub fn is_on(&self) -> bool {
-        self.screen_on
+        self.power != DisplayPower::Off
+    }
+
+    /// True only in normal full-brightness active mode (`On`).
+    pub fn is_active(&self) -> bool {
+        self.power == DisplayPower::On
+    }
+
+    /// True while in hardware AOD (`Doze` or `DozeSuspend`).
+    pub fn is_dozing(&self) -> bool {
+        matches!(self.power, DisplayPower::Doze | DisplayPower::DozeSuspend)
+    }
+
+    /// Transition panel/DECON into `DOZE` so frames can be pushed at low power.
+    pub fn enter_doze(&mut self) -> bool {
+        if self.power == DisplayPower::Doze {
+            return true;
+        }
+        if !self.doze_supported {
+            self.set_brightness(5);
+            let _ = self.set_power(true);
+            return false;
+        }
+        let pwr = DISP_PWR_DOZE;
+        let rc = unsafe {
+            libc::ioctl(
+                self.file.as_raw_fd(),
+                S3CFB_POWER_MODE as _,
+                &pwr as *const u32,
+            )
+        };
+        if rc == 0 {
+            self.power = DisplayPower::Doze;
+            true
+        } else {
+            eprintln!("[fb] S3CFB_POWER_MODE(DOZE) failed; disabling hardware doze");
+            self.doze_supported = false;
+            self.set_brightness(5);
+            false
+        }
+    }
+
+    /// Suspend DECON/DSIM after the frame settles in the panel's internal GRAM.
+    pub fn enter_doze_suspend(&mut self) -> bool {
+        if self.power == DisplayPower::DozeSuspend {
+            return true;
+        }
+        if !self.doze_supported || self.power != DisplayPower::Doze {
+            return false;
+        }
+        let pwr = DISP_PWR_DOZE_SUSPEND;
+        let rc = unsafe {
+            libc::ioctl(
+                self.file.as_raw_fd(),
+                S3CFB_POWER_MODE as _,
+                &pwr as *const u32,
+            )
+        };
+        if rc == 0 {
+            self.power = DisplayPower::DozeSuspend;
+            true
+        } else {
+            eprintln!("[fb] S3CFB_POWER_MODE(DOZE_SUSPEND) failed");
+            false
+        }
     }
 
     pub fn set_power(&mut self, on: bool) -> Result<()> {
-        if self.screen_on == on {
-            return Ok(());
-        }
-        if !on {
+        if on {
+            if self.power == DisplayPower::On {
+                return Ok(());
+            }
+            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK as _, FB_BLANK_UNBLANK) };
+            if rc < 0 {
+                eprintln!("[fb] FBIOBLANK({FB_BLANK_UNBLANK}) failed");
+            }
+            self.power = DisplayPower::On;
+        } else {
+            if self.power == DisplayPower::Off {
+                return Ok(());
+            }
+            // DECON is off during DOZE_SUSPEND; wake to DOZE before clear_black() calls FBIOPAN_DISPLAY.
+            if self.power == DisplayPower::DozeSuspend {
+                self.enter_doze();
+            }
             self.clear_black();
             self.set_brightness(0);
+            let rc =
+                unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK as _, FB_BLANK_POWERDOWN) };
+            if rc < 0 {
+                eprintln!("[fb] FBIOBLANK({FB_BLANK_POWERDOWN}) failed");
+            }
+            self.power = DisplayPower::Off;
         }
-        let mode = if on { FB_BLANK_UNBLANK } else { FB_BLANK_POWERDOWN };
-        let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), FBIOBLANK as _, mode) };
-        if rc < 0 {
-            eprintln!("[fb] FBIOBLANK({mode}) failed");
-        }
-        self.screen_on = on;
         Ok(())
     }
 
@@ -157,6 +253,9 @@ impl Framebuffer {
 
     /// Blit a 360x360 `tiny-skia` RGBA Pixmap to `/dev/fb0` (XRGB) with optional 0/90/180/270° rotation.
     pub fn present(&mut self, pixmap: &Pixmap, rot: u8) {
+        if self.power == DisplayPower::DozeSuspend {
+            self.enter_doze();
+        }
         let src = pixmap.data();
         let dst_u32: &mut [u32] = unsafe {
             std::slice::from_raw_parts_mut(

@@ -9,8 +9,12 @@ pub enum IdleTier {
     Active,
     /// Tier 1: panel/CPU/ABOX idle, radios still warm during grace period.
     ScreenOff,
+    /// Tier 1 (AOD): panel in DOZE_SUSPEND, radios still warm during grace period.
+    Aod,
     /// Tier 2: Wi-Fi & BLE runtime-suspended (Lazy Wake active).
     DeepIdle,
+    /// Tier 2 (AOD): panel in DOZE_SUSPEND, Wi-Fi & BLE runtime-suspended.
+    AodDeepIdle,
     /// Screen ON showing Clock only while radios remain asleep.
     ClockPeek,
     /// Tier 3: kernel suspend-to-RAM (opt-in).
@@ -22,7 +26,9 @@ impl IdleTier {
         match self {
             Self::Active => "Active",
             Self::ScreenOff => "Screen off",
+            Self::Aod => "AOD",
             Self::DeepIdle => "Radios asleep",
+            Self::AodDeepIdle => "AOD · Radios off",
             Self::ClockPeek => "Clock peek",
             Self::MemSuspend => "RAM sleep",
         }
@@ -33,7 +39,9 @@ impl IdleTier {
 pub struct IdleInputs {
     pub now: Instant,
     pub docked: bool,
-    pub screen_on: bool,
+    pub screen_active: bool,
+    pub aod_active: bool,
+    pub secs_until_next_minute: u64,
     pub turn_busy: bool,
     pub ssh_active: bool,
     pub update_mode: bool,
@@ -60,12 +68,14 @@ const RADIO_WAKE_WINDOW: Duration = Duration::from_secs(12);
 const MIN_RADIO_SLEEP_SECS: u64 = 15;
 const MIN_SUSPEND_SECS: u64 = 30;
 const MIN_TIMER_HEADROOM: Duration = Duration::from_secs(15);
+const AOD_MEM_REARM_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub struct IdlePolicy {
     tier: IdleTier,
     screen_off_since: Option<Instant>,
     deep_idle_since: Option<Instant>,
+    aod_mem_rearm_at: Option<Instant>,
     radios_asleep: bool,
     radios_waking_until: Option<Instant>,
     suspend_count: u32,
@@ -85,6 +95,7 @@ impl IdlePolicy {
             tier: IdleTier::Active,
             screen_off_since: None,
             deep_idle_since: None,
+            aod_mem_rearm_at: None,
             radios_asleep: false,
             radios_waking_until: None,
             suspend_count: 0,
@@ -125,8 +136,10 @@ impl IdlePolicy {
         }
         match self.tier {
             IdleTier::Active | IdleTier::ClockPeek => Duration::from_secs(2),
-            IdleTier::ScreenOff => Duration::from_secs(15),
-            IdleTier::DeepIdle | IdleTier::MemSuspend => Duration::from_secs(60),
+            IdleTier::ScreenOff | IdleTier::Aod => Duration::from_secs(15),
+            IdleTier::DeepIdle | IdleTier::AodDeepIdle | IdleTier::MemSuspend => {
+                Duration::from_secs(60)
+            }
         }
     }
 
@@ -142,13 +155,20 @@ impl IdlePolicy {
             return None;
         }
         if self.radios_asleep {
-            if suspend_ram_enabled && self.tier == IdleTier::DeepIdle {
+            if suspend_ram_enabled
+                && matches!(self.tier, IdleTier::DeepIdle | IdleTier::AodDeepIdle)
+            {
+                if self.tier == IdleTier::AodDeepIdle {
+                    if let Some(rearm) = self.aod_mem_rearm_at {
+                        return Some(rearm);
+                    }
+                }
                 self.deep_idle_since
                     .map(|t| t + Duration::from_secs(suspend_secs.max(MIN_SUSPEND_SECS)))
             } else {
                 None
             }
-        } else if self.tier == IdleTier::ScreenOff {
+        } else if matches!(self.tier, IdleTier::ScreenOff | IdleTier::Aod) {
             self.screen_off_since
                 .map(|t| t + Duration::from_secs(radio_sleep_secs.max(MIN_RADIO_SLEEP_SECS)))
         } else {
@@ -161,6 +181,7 @@ impl IdlePolicy {
         if self.radios_asleep {
             self.tier = IdleTier::ClockPeek;
             self.screen_off_since = None;
+            self.aod_mem_rearm_at = None;
         }
     }
 
@@ -169,6 +190,7 @@ impl IdlePolicy {
     pub fn request_radios_wake(&mut self, now: Instant) -> bool {
         self.screen_off_since = None;
         self.deep_idle_since = None;
+        self.aod_mem_rearm_at = None;
         self.tier = IdleTier::Active;
         if self.radios_asleep {
             self.radios_asleep = false;
@@ -179,12 +201,18 @@ impl IdlePolicy {
         }
     }
 
-    pub fn note_mem_resume(&mut self, now: Instant, slept: Duration) {
+    pub fn note_mem_resume(&mut self, now: Instant, slept: Duration, aod_tick_resume: bool) {
         self.suspend_count = self.suspend_count.saturating_add(1);
         self.total_suspend_secs = self.total_suspend_secs.saturating_add(slept.as_secs());
         self.last_mem_resume = Some(now);
-        self.tier = IdleTier::DeepIdle;
-        self.deep_idle_since = Some(now);
+        if aod_tick_resume {
+            self.tier = IdleTier::AodDeepIdle;
+            self.aod_mem_rearm_at = Some(now + AOD_MEM_REARM_DELAY);
+        } else {
+            self.tier = IdleTier::DeepIdle;
+            self.deep_idle_since = Some(now);
+            self.aod_mem_rearm_at = None;
+        }
     }
 
     pub fn evaluate(&mut self, inp: IdleInputs) -> IdleAction {
@@ -202,8 +230,9 @@ impl IdlePolicy {
             return IdleAction::None;
         }
 
-        if inp.screen_on {
+        if inp.screen_active {
             self.screen_off_since = None;
+            self.aod_mem_rearm_at = None;
             self.tier = if self.radios_asleep {
                 IdleTier::ClockPeek
             } else {
@@ -212,7 +241,7 @@ impl IdlePolicy {
             return IdleAction::None;
         }
 
-        // Off-charger with screen powered down
+        // Off-charger with screen powered down or in hardware AOD
         let off_since = *self.screen_off_since.get_or_insert(inp.now);
         let inhibited = inp.turn_busy
             || inp.ssh_active
@@ -222,7 +251,11 @@ impl IdlePolicy {
             || inp.level_active;
 
         if self.radios_asleep {
-            self.tier = IdleTier::DeepIdle;
+            self.tier = if inp.aod_active {
+                IdleTier::AodDeepIdle
+            } else {
+                IdleTier::DeepIdle
+            };
             let deep_since = *self.deep_idle_since.get_or_insert(inp.now);
             if !inp.auto_idle_enabled || inp.update_mode {
                 self.request_radios_wake(inp.now);
@@ -231,31 +264,48 @@ impl IdlePolicy {
             let timer_ok = inp
                 .next_timer_in
                 .is_none_or(|d| d >= MIN_TIMER_HEADROOM);
-            if inp.suspend_ram_enabled
-                && !inhibited
-                && timer_ok
-                && inp.now.duration_since(deep_since)
+            let aod_minute_ok =
+                !inp.aod_active || inp.secs_until_next_minute >= MIN_TIMER_HEADROOM.as_secs();
+            let wait_elapsed = if inp.aod_active && self.aod_mem_rearm_at.is_some() {
+                self.aod_mem_rearm_at.is_some_and(|t| inp.now >= t)
+            } else {
+                inp.now.duration_since(deep_since)
                     >= Duration::from_secs(inp.suspend_secs.max(MIN_SUSPEND_SECS))
-            {
-                let wake_after_secs = inp
+            };
+            if inp.suspend_ram_enabled && !inhibited && timer_ok && aod_minute_ok && wait_elapsed {
+                let timer_wake = inp
                     .next_timer_in
                     .map(|d| d.as_secs().saturating_sub(2).max(5))
-                    .unwrap_or(DEFAULT_WAKEALARM_SECS)
-                    .min(DEFAULT_WAKEALARM_SECS);
+                    .unwrap_or(DEFAULT_WAKEALARM_SECS);
+                let wake_after_secs = if inp.aod_active {
+                    let aod_wake = inp.secs_until_next_minute.saturating_sub(1).max(5);
+                    timer_wake.min(aod_wake).min(DEFAULT_WAKEALARM_SECS)
+                } else {
+                    timer_wake.min(DEFAULT_WAKEALARM_SECS)
+                };
+                self.aod_mem_rearm_at = None;
                 self.tier = IdleTier::MemSuspend;
                 return IdleAction::EnterMemSuspend { wake_after_secs };
             }
             return IdleAction::None;
         }
 
-        self.tier = IdleTier::ScreenOff;
+        self.tier = if inp.aod_active {
+            IdleTier::Aod
+        } else {
+            IdleTier::ScreenOff
+        };
         if inp.auto_idle_enabled
             && !inhibited
             && inp.now.duration_since(off_since)
                 >= Duration::from_secs(inp.radio_sleep_secs.max(MIN_RADIO_SLEEP_SECS))
         {
             self.radios_asleep = true;
-            self.tier = IdleTier::DeepIdle;
+            self.tier = if inp.aod_active {
+                IdleTier::AodDeepIdle
+            } else {
+                IdleTier::DeepIdle
+            };
             self.deep_idle_since = Some(inp.now);
             return IdleAction::EnterDeepIdle;
         }
@@ -309,9 +359,16 @@ pub fn resume_radios_from_idle() {
 
 /// Enter Linux suspend-to-RAM (`mem`), arming the RTC wakealarm and guaranteeing wakelock restore.
 #[cfg(target_os = "linux")]
-pub fn enter_mem_suspend(wake_after_secs: u64, full_pd_off: bool) -> anyhow::Result<Duration> {
+pub fn enter_mem_suspend(
+    wake_after_secs: u64,
+    full_pd_off: bool,
+    aod_active: bool,
+) -> anyhow::Result<Duration> {
     use crate::hw::switches;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Never power off pd-dispaud while the AMOLED panel is self-refreshing in DOZE_SUSPEND.
+    let effective_full_pd_off = full_pd_off && !aod_active;
 
     const WAKE_LOCK: &str = "/sys/power/wake_lock";
     const WAKE_UNLOCK: &str = "/sys/power/wake_unlock";
@@ -333,7 +390,7 @@ pub fn enter_mem_suspend(wake_after_secs: u64, full_pd_off: bool) -> anyhow::Res
         }
     }
 
-    // 1. Arm RTC wakealarm for timers / periodic battery checks
+    // 1. Arm RTC wakealarm for timers / minute ticks / periodic battery checks
     let _ = fs::write(RTC_WAKEALARM, b"0\n");
     if wake_after_secs > 0 {
         if let Ok(now_epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
@@ -343,7 +400,7 @@ pub fn enter_mem_suspend(wake_after_secs: u64, full_pd_off: bool) -> anyhow::Res
     }
 
     // 2. Configure SM-R800 sleep domain policy
-    if full_pd_off {
+    if effective_full_pd_off {
         let _ = fs::write(SLEEP_PD_OFF, b"3\n");
         let _ = fs::write(DISPAUD_SLEEP_OFF, b"Y\n");
         if switches::read_uptime_secs().unwrap_or(0.0) >= 25.0 {
@@ -357,7 +414,9 @@ pub fn enter_mem_suspend(wake_after_secs: u64, full_pd_off: bool) -> anyhow::Res
     }
 
     // 3. Drop wakelock with guaranteed RAII re-acquisition
-    let _guard = WakeLockGuard { full_pd_off };
+    let _guard = WakeLockGuard {
+        full_pd_off: effective_full_pd_off,
+    };
     let _ = fs::write(WAKE_UNLOCK, b"orb-watch\n");
 
     let started = Instant::now();
@@ -366,7 +425,11 @@ pub fn enter_mem_suspend(wake_after_secs: u64, full_pd_off: bool) -> anyhow::Res
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn enter_mem_suspend(_wake_after_secs: u64, _full_pd_off: bool) -> anyhow::Result<Duration> {
+pub fn enter_mem_suspend(
+    _wake_after_secs: u64,
+    _full_pd_off: bool,
+    _aod_active: bool,
+) -> anyhow::Result<Duration> {
     Ok(Duration::ZERO)
 }
 
@@ -378,7 +441,9 @@ mod tests {
         IdleInputs {
             now,
             docked: false,
-            screen_on: false,
+            screen_active: false,
+            aod_active: false,
+            secs_until_next_minute: 60,
             turn_busy: false,
             ssh_active: false,
             update_mode: false,
@@ -419,7 +484,7 @@ mod tests {
         p.on_clock_peek();
         assert_eq!(p.tier(), IdleTier::ClockPeek);
         let mut peek = inputs(t0 + Duration::from_secs(95));
-        peek.screen_on = true;
+        peek.screen_active = true;
         assert_eq!(p.evaluate(peek), IdleAction::None);
         assert_eq!(p.tier(), IdleTier::ClockPeek);
         assert!(p.radios_asleep());
@@ -521,7 +586,7 @@ mod tests {
 
         // Resume resets deep_idle_since so we don't suspend again immediately
         let wake_t = t0 + Duration::from_secs(418);
-        p.note_mem_resume(wake_t, Duration::from_secs(118));
+        p.note_mem_resume(wake_t, Duration::from_secs(118), false);
         assert_eq!(p.suspend_count(), 1);
         assert_eq!(p.total_suspend_secs(), 118);
         assert_eq!(p.tier(), IdleTier::DeepIdle);
@@ -600,5 +665,106 @@ mod tests {
    1: C301A8C0:0016 0A01A8C0:D123 01 00000000:00000000 00:00000000 00000000     0        0 34567 1 00000000 20 4 30 10 -1
 ";
         assert!(parse_proc_net_tcp_has_established_port(with_ssh, 22));
+    }
+
+    #[test]
+    fn aod_enters_deep_idle_and_preserves_clock_peek() {
+        let t0 = Instant::now();
+        let mut p = IdlePolicy::new();
+        let mut aod = inputs(t0);
+        aod.aod_active = true;
+
+        assert_eq!(p.evaluate(aod), IdleAction::None);
+        assert_eq!(p.tier(), IdleTier::Aod);
+        assert_eq!(p.poll_interval(t0), Duration::from_secs(15));
+
+        aod.now = t0 + Duration::from_secs(90);
+        assert_eq!(p.evaluate(aod), IdleAction::EnterDeepIdle);
+        assert_eq!(p.tier(), IdleTier::AodDeepIdle);
+        assert!(p.radios_asleep());
+        assert_eq!(p.poll_interval(aod.now), Duration::from_secs(60));
+
+        // Waking from AOD to check full clock keeps radios asleep
+        p.on_clock_peek();
+        let mut peek = inputs(t0 + Duration::from_secs(95));
+        peek.screen_active = true;
+        assert_eq!(p.evaluate(peek), IdleAction::None);
+        assert_eq!(p.tier(), IdleTier::ClockPeek);
+        assert!(p.radios_asleep());
+
+        // Returning to AOD goes straight back to AodDeepIdle
+        aod.now = t0 + Duration::from_secs(105);
+        assert_eq!(p.evaluate(aod), IdleAction::None);
+        assert_eq!(p.tier(), IdleTier::AodDeepIdle);
+        assert!(p.radios_asleep());
+    }
+
+    #[test]
+    fn aod_mem_suspend_aligns_to_next_minute_and_rearms_quickly() {
+        let t0 = Instant::now();
+        let mut p = IdlePolicy::new();
+        let mut aod = inputs(t0);
+        aod.aod_active = true;
+        aod.suspend_ram_enabled = true;
+        aod.secs_until_next_minute = 45;
+
+        assert_eq!(p.evaluate(aod), IdleAction::None);
+        aod.now = t0 + Duration::from_secs(90);
+        assert_eq!(p.evaluate(aod), IdleAction::EnterDeepIdle);
+
+        // After suspend_secs (180s), align wakealarm to secs_until_next_minute - 1
+        aod.now = t0 + Duration::from_secs(270);
+        assert_eq!(
+            p.evaluate(aod),
+            IdleAction::EnterMemSuspend {
+                wake_after_secs: 44
+            }
+        );
+
+        // RTC resume in AOD mode re-arms fast (2s) instead of waiting another 180s
+        let wake_t = t0 + Duration::from_secs(314);
+        p.note_mem_resume(wake_t, Duration::from_secs(44), true);
+        assert_eq!(p.tier(), IdleTier::AodDeepIdle);
+
+        let mut after_1s = aod;
+        after_1s.now = wake_t + Duration::from_secs(1);
+        after_1s.secs_until_next_minute = 59;
+        assert_eq!(p.evaluate(after_1s), IdleAction::None);
+
+        let mut after_2s = aod;
+        after_2s.now = wake_t + Duration::from_secs(2);
+        after_2s.secs_until_next_minute = 58;
+        assert_eq!(
+            p.evaluate(after_2s),
+            IdleAction::EnterMemSuspend {
+                wake_after_secs: 57
+            }
+        );
+    }
+
+    #[test]
+    fn aod_mem_suspend_defers_when_minute_tick_imminent() {
+        let t0 = Instant::now();
+        let mut p = IdlePolicy::new();
+        let mut aod = inputs(t0);
+        aod.aod_active = true;
+        aod.suspend_ram_enabled = true;
+
+        p.evaluate(aod);
+        aod.now = t0 + Duration::from_secs(90);
+        assert_eq!(p.evaluate(aod), IdleAction::EnterDeepIdle);
+
+        aod.now = t0 + Duration::from_secs(270);
+        aod.secs_until_next_minute = 10; // < 15s headroom
+        assert_eq!(p.evaluate(aod), IdleAction::None);
+        assert_eq!(p.tier(), IdleTier::AodDeepIdle);
+
+        aod.secs_until_next_minute = 58;
+        assert_eq!(
+            p.evaluate(aod),
+            IdleAction::EnterMemSuspend {
+                wake_after_secs: 57
+            }
+        );
     }
 }

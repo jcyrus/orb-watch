@@ -21,6 +21,8 @@ pub const SUSPEND_ENABLED_FLAG: &str = "/etc/orb-watch/suspend-enabled";
 const GPS_PWR_EN_PATH: &str = "/sys/class/gps/gps/gps_pwr_en";
 const SSP_ENABLE_PATH: &str = "/sys/class/sensors/ssp_sensor/enable";
 const DECON_KEEP_PANEL_PATH: &str = "/sys/module/decon/parameters/r800_keep_panel_on";
+const PANEL_HLPM_PATH: &str = "/sys/module/panel_samsung_s6e36w3x01/parameters/r800_hlpm";
+const PANEL_HLPM_KICK_PATH: &str = "/sys/module/panel_samsung_s6e36w3x01/parameters/r800_hlpm_kick";
 const ABOX_RTPM_POWEROFF_PATH: &str = "/sys/module/abox/parameters/r800_rtpm_poweroff";
 const ABOX_POWER_CONTROL_PATH: &str = "/sys/devices/platform/14a50000.abox/power/control";
 const CPU0_IDLE1_DISABLE_PATH: &str = "/sys/devices/system/cpu/cpu0/cpuidle/state1/disable";
@@ -271,6 +273,19 @@ pub fn apply_abox_rtpm(enable: bool) {
         let _ = fs::write(ABOX_RTPM_POWEROFF_PATH, b"0\n");
         let _ = fs::write(ABOX_POWER_CONTROL_PATH, b"on\n");
     }
+}
+
+/// Toggle SM-R800 panel driver hardware HLPM mode (`r800_hlpm`).
+/// `false` (default) keeps clean normal-mode AID/ELVSS level 0 in `DOZE_SUSPEND`.
+pub fn apply_aod_hlpm(enable: bool) {
+    let val = if enable { b"Y\n" } else { b"N\n" };
+    let _ = fs::write(PANEL_HLPM_PATH, val);
+}
+
+/// Trigger a full HLPM exit + re-entry kick (`2`) while `dsim->state == DSIM_STATE_DOZE`
+/// to prevent the SM-R800 hardware HLPM 1–2 min fade quirk.
+pub fn kick_aod_hlpm() {
+    let _ = fs::write(PANEL_HLPM_KICK_PATH, b"2\n");
 }
 
 /// Apply panel power-down (`r800_keep_panel_on=0`), CPU state1, and uptime-guarded ABOX runtime PM.

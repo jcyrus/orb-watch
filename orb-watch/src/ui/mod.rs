@@ -145,6 +145,7 @@ pub struct RenderContext<'a> {
     pub active_pair: &'a LanguagePair,
     pub key_card: &'a KeyCardUiState,
     pub update_mode: Option<&'a UpdateModeSnapshot>,
+    pub aod: bool,
 }
 
 pub struct Renderer {
@@ -186,6 +187,7 @@ impl Renderer {
                     ctx.power,
                     ctx.power_saver,
                     ctx.status_banner,
+                    ctx.aod,
                 );
             }
             ScreenView::Drawer { selected } => {
@@ -267,6 +269,7 @@ impl Renderer {
                         ctx.power,
                         ctx.power_saver,
                         ctx.status_banner,
+                        false,
                     );
                 }
                 shade::draw(

@@ -14,7 +14,7 @@ use crate::ai::AiEvent;
 use crate::apps::{AppId, DrawerState};
 use crate::config::{Config, DEFAULT_CONFIG_PATH};
 use crate::hw::audio::{MicCapture, PlaybackMode, SpeakerPlayer};
-use crate::hw::fb::Framebuffer;
+use crate::hw::fb::{DisplayPower, Framebuffer};
 use crate::hw::input::{spawn_input_watchers, InputEvent};
 use crate::hw::nfc::{
     load_card_deck, save_card_deck, KeyCardUiState, NfcEvent, NfcSession,
@@ -28,9 +28,9 @@ use crate::hw::power::{
     spawn_power_uevent_watcher, vibrate_ms, vibrate_ui_ms, BatteryLevel, PowerState,
 };
 use crate::hw::switches::{
-    apply_deep_idle, ble_is_enabled, deep_idle_enabled, force_gps_standby, gps_hub_enabled,
-    nfc_enabled, set_ble_enabled, set_gps_hub_enabled, suspend_ram_enabled, toggle_power_saver,
-    wlan_ip_label,
+    apply_aod_hlpm, apply_deep_idle, ble_is_enabled, deep_idle_enabled, force_gps_standby,
+    gps_hub_enabled, kick_aod_hlpm, nfc_enabled, set_ble_enabled, set_gps_hub_enabled,
+    suspend_ram_enabled, toggle_power_saver, wlan_ip_label,
 };
 use crate::hw::update_mode::{
     start_runtime_services, stop_runtime_services, uptime_secs_now, UpdateModeManager,
@@ -63,6 +63,7 @@ enum ActiveTurnKind {
 
 const MAX_TURN_MIC_BYTES: usize = 960_000; // 30s @ 16 kHz mono S16_LE
 const TOP_TAP_THRESHOLD: Duration = Duration::from_millis(350);
+const DOZE_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 struct TurnRuntime {
     ptt_mic: Option<MicCapture>,
@@ -161,6 +162,7 @@ async fn main() -> Result<()> {
     force_gps_standby();
     hw::nfc::force_nfc_power_off();
     apply_deep_idle(deep_idle_enabled());
+    apply_aod_hlpm(prefs.aod_hlpm);
 
     let mut drawer = DrawerState::default();
     let mut translator = TranslatorState::new(prefs.translate_voice);
@@ -230,6 +232,7 @@ async fn main() -> Result<()> {
     let mut batt_level = BatteryLevel::Ok;
     let mut last_raw_level = BatteryLevel::Ok;
     let mut shutdown_at: Option<Instant> = None;
+    let mut doze_suspend_at: Option<Instant> = None;
 
     let mut rt = TurnRuntime::new();
     let mut anim_tick: u32 = 0;
@@ -312,6 +315,7 @@ async fn main() -> Result<()> {
         };
         let deadline = [
             next_frame,
+            doze_suspend_at,
             error_until,
             shutdown_at,
             transient_banner.as_ref().map(|v| v.1),
@@ -382,8 +386,10 @@ async fn main() -> Result<()> {
 
             Some(ev) = input_rx.recv() => {
                 last_activity = Instant::now();
-                let was_off = !fb.is_on();
+                let was_off = !fb.is_active();
+                let woke_from_dock_doze = power.docked && fb.is_dozing();
                 if was_off {
+                    doze_suspend_at = None;
                     let _ = fb.set_power(true);
                     fb.set_brightness(if power.docked && !dock_bright {
                         cfg.display.dock_brightness
@@ -933,7 +939,7 @@ async fn main() -> Result<()> {
                         InputEvent::TouchDown
                     }
                     InputEvent::BottomDown => {
-                        wake_bottom = was_off;
+                        wake_bottom = was_off && !woke_from_dock_doze;
                         bottom_sleep_deadline = None;
                         continue;
                     }
@@ -1370,7 +1376,16 @@ async fn main() -> Result<()> {
             } => {
                 bottom_sleep_deadline = None;
                 if !power.docked && !rt.is_busy() {
-                    let _ = fb.set_power(false);
+                    if aod_eligible(&cfg, &prefs, &power, &view) {
+                        menu.close();
+                        translator.phase = TranslatePhase::Idle;
+                        view = ScreenView::Clock(face);
+                        fb.enter_doze();
+                        dirty = true;
+                    } else {
+                        doze_suspend_at = None;
+                        let _ = fb.set_power(false);
+                    }
                 }
             }
 
@@ -1623,6 +1638,15 @@ async fn main() -> Result<()> {
                     let _ = fb.set_power(false);
                     graceful_poweroff();
                 }
+                if doze_suspend_at.is_some_and(|dl| now >= dl) {
+                    doze_suspend_at = None;
+                    if fb.power() == DisplayPower::Doze {
+                        if !power.docked && prefs.aod_hlpm {
+                            kick_aod_hlpm();
+                        }
+                        let _ = fb.enter_doze_suspend();
+                    }
+                }
                 if !fb.is_on() {
                     continue;
                 }
@@ -1643,6 +1667,9 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     shown_minute = Some(minute);
+                }
+                if fb.power() == DisplayPower::DozeSuspend {
+                    fb.enter_doze();
                 }
                 dirty = false;
                 last_clock_draw = Instant::now();
@@ -1696,9 +1723,13 @@ async fn main() -> Result<()> {
                     active_pair,
                     key_card: &key_card,
                     update_mode: update_snap.as_ref(),
+                    aod: !power.docked && fb.is_dozing(),
                 };
                 let pix = renderer.render(&view, &ctx);
                 fb.present(pix, rot);
+                if fb.power() == DisplayPower::Doze {
+                    doze_suspend_at = Some(Instant::now() + DOZE_SETTLE_DELAY);
+                }
             }
         }
 
@@ -1804,6 +1835,7 @@ async fn main() -> Result<()> {
                     error_until = None;
                     bottom_sleep_deadline = None;
                     vibrate_ms(120);
+                    doze_suspend_at = None;
                     let _ = fb.set_power(true);
                     fb.set_brightness(cfg.display.wrist_brightness);
                     menu.close();
@@ -1823,6 +1855,7 @@ async fn main() -> Result<()> {
                 if power.docked != prev_dock {
                     dock_bright = false;
                     bottom_sleep_deadline = None;
+                    doze_suspend_at = None;
                     let _ = fb.set_power(true);
                     fb.set_brightness(if power.docked {
                         cfg.display.dock_brightness
@@ -1842,7 +1875,7 @@ async fn main() -> Result<()> {
                     dirty = true;
                 }
 
-                // Auto-sleep in wrist mode when idle
+                // Auto-sleep (or enter AOD) in wrist mode when idle
                 let sleep_secs = if matches!(view, ScreenView::KeyCard) {
                     cfg.display.wrist_sleep_secs.max(60)
                 } else if matches!(view, ScreenView::UpdateMode) {
@@ -1851,26 +1884,60 @@ async fn main() -> Result<()> {
                     cfg.display.wrist_sleep_secs
                 };
                 if !power.docked
-                    && fb.is_on()
+                    && fb.is_active()
                     && !rt.is_busy()
                     && bottom_sleep_deadline.is_none()
                     && shutdown_at.is_none()
                     && !(matches!(view, ScreenView::Settings(_)) && menu.connecting())
                     && last_activity.elapsed() >= Duration::from_secs(sleep_secs)
                 {
-                    if !matches!(view, ScreenView::UpdateMode) {
+                    if aod_eligible(&cfg, &prefs, &power, &view) {
                         menu.close();
                         translator.phase = TranslatePhase::Idle;
                         view = ScreenView::Clock(face);
+                        fb.enter_doze();
+                        dirty = true;
+                    } else {
+                        if !matches!(view, ScreenView::UpdateMode) {
+                            menu.close();
+                            translator.phase = TranslatePhase::Idle;
+                            view = ScreenView::Clock(face);
+                        }
+                        doze_suspend_at = None;
+                        let _ = fb.set_power(false);
                     }
+                }
+
+                // Enter DOZE_SUSPEND on dimmed dock while keeping CHG % dock clock visible
+                if dock_doze_eligible(
+                    &cfg,
+                    &power,
+                    dock_bright,
+                    &view,
+                    rt.is_busy(),
+                    update_mode.is_active(),
+                ) && fb.is_active()
+                    && last_activity.elapsed() >= Duration::from_secs(cfg.display.wrist_sleep_secs)
+                {
+                    fb.enter_doze();
+                    dirty = true;
+                }
+
+                // Dynamic AOD demotion when battery drops <= threshold or Power Saver turns on
+                if !power.docked
+                    && fb.is_dozing()
+                    && !aod_eligible(&cfg, &prefs, &power, &view)
+                {
+                    doze_suspend_at = None;
                     let _ = fb.set_power(false);
                 }
 
                 // Tiered Auto-Idle state machine (radios sleep + opt-in RAM suspend)
                 let now_idle = Instant::now();
                 let mem_sleep_on = cfg.idle.suspend_enabled || suspend_ram_enabled();
+                let aod_active = !power.docked && fb.is_dozing();
                 let ssh_active = ssh_conn_cached.unwrap_or_else(|| {
-                    if !power.docked && !fb.is_on() {
+                    if !power.docked && !fb.is_active() {
                         has_active_ssh_session()
                     } else {
                         false
@@ -1880,8 +1947,10 @@ async fn main() -> Result<()> {
                 let action = idle.evaluate(IdleInputs {
                     now: now_idle,
                     docked: power.docked,
-                    screen_on: fb.is_on(),
-                    turn_busy: rt.is_busy(),
+                    screen_active: fb.is_active(),
+                    aod_active,
+                    secs_until_next_minute: secs_until_next_minute(),
+                    turn_busy: rt.is_busy() || doze_suspend_at.is_some(),
                     ssh_active,
                     update_mode: update_mode.is_active(),
                     menu_connecting: matches!(view, ScreenView::Settings(_)) && menu.connecting(),
@@ -1907,12 +1976,12 @@ async fn main() -> Result<()> {
                         tokio::task::spawn_blocking(resume_radios_from_idle);
                     }
                     IdleAction::EnterMemSuspend { wake_after_secs } => {
-                        let full_pd_off = cfg.idle.suspend_full_pd_off;
+                        let full_pd_off = cfg.idle.suspend_full_pd_off && !aod_active;
                         eprintln!(
-                            "[idle] entering MemSuspend (wakealarm={wake_after_secs}s, full_pd_off={full_pd_off})"
+                            "[idle] entering MemSuspend (wakealarm={wake_after_secs}s, full_pd_off={full_pd_off}, aod={aod_active})"
                         );
                         let res = tokio::task::spawn_blocking(move || {
-                            enter_mem_suspend(wake_after_secs, full_pd_off)
+                            enter_mem_suspend(wake_after_secs, full_pd_off, aod_active)
                         })
                         .await;
                         let slept = match res {
@@ -1927,7 +1996,12 @@ async fn main() -> Result<()> {
                             }
                         };
                         eprintln!("[idle] resumed from MemSuspend after {}s", slept.as_secs());
-                        idle.note_mem_resume(Instant::now(), slept);
+                        idle.note_mem_resume(Instant::now(), slept, aod_active);
+                        if aod_active
+                            && shown_minute != Some(chrono::Utc::now().timestamp().div_euclid(60))
+                        {
+                            dirty = true;
+                        }
                         recheck = true;
                         continue;
                     }
@@ -1935,7 +2009,7 @@ async fn main() -> Result<()> {
 
                 let sched_now = Instant::now();
                 let mut poll_at = sched_now + idle.poll_interval(sched_now);
-                if fb.is_on() && matches!(view, ScreenView::UpdateMode) {
+                if fb.is_active() && matches!(view, ScreenView::UpdateMode) {
                     poll_at = poll_at.min(sched_now + Duration::from_secs(1));
                 }
                 next_power_tick = idle
@@ -2017,6 +2091,41 @@ fn can_cold_wake_radios(idle: &mut IdlePolicy, next_power_tick: &mut Instant) ->
     let was_idled = idle.radios_asleep() || idle.is_radios_waking(now);
     wake_radios_if_needed(idle, now, next_power_tick);
     user_has_radio && was_idled
+}
+
+fn aod_eligible(
+    cfg: &Config,
+    prefs: &settings::RuntimePrefs,
+    power: &PowerState,
+    view: &ScreenView,
+) -> bool {
+    prefs.aod_enabled
+        && prefs.power_saver.is_none()
+        && !power.docked
+        && (!power.battery_known || power.battery_pct > cfg.display.aod_min_battery_pct)
+        && !matches!(view, ScreenView::UpdateMode | ScreenView::Shutdown)
+}
+
+fn dock_doze_eligible(
+    cfg: &Config,
+    power: &PowerState,
+    dock_bright: bool,
+    view: &ScreenView,
+    rt_busy: bool,
+    update_active: bool,
+) -> bool {
+    cfg.display.dock_doze_enabled
+        && power.docked
+        && !dock_bright
+        && cfg.display.dock_brightness <= 35
+        && matches!(view, ScreenView::Clock(_))
+        && !rt_busy
+        && !update_active
+}
+
+fn secs_until_next_minute() -> u64 {
+    let sec = chrono::Utc::now().timestamp().rem_euclid(60);
+    (60 - sec) as u64
 }
 
 /// Wait up to `max_wait` for either Wi-Fi or BLE L2CAP relay to come up after a cold radio wake.
