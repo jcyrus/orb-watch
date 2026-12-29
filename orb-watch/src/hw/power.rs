@@ -37,6 +37,12 @@ pub struct PowerState {
     pub ble_up: bool,
     pub ble_l2cap_open: bool,
     pub ble_bonded: bool,
+    /// Instantaneous battery current in mA (negative = discharging), when exposed by fuel gauge.
+    pub current_ma: Option<i32>,
+    /// Current Auto-Idle tier label surfaced in Hardware Info.
+    pub idle_label: &'static str,
+    /// Total completed Tier 3 RAM suspend cycles since daemon start.
+    pub ram_sleeps: u32,
 }
 
 impl PowerState {
@@ -111,6 +117,7 @@ pub fn read_power_state() -> PowerState {
         .map(|s| s.trim() == "up")
         .unwrap_or(false);
     let (ble_up, ble_bonded, ble_l2cap_open) = read_ble_status(BLE_STATUS_PATH);
+    let current_ma = crate::hw::switches::battery_current_ma();
 
     PowerState {
         docked,
@@ -122,6 +129,9 @@ pub fn read_power_state() -> PowerState {
         ble_up,
         ble_l2cap_open,
         ble_bonded,
+        current_ma,
+        idle_label: "Active",
+        ram_sleeps: 0,
     }
 }
 
@@ -193,6 +203,89 @@ pub async fn set_wifi_power_save(enable: bool) {
         Ok(status) => eprintln!("[wifi] iw set power_save {mode} exited with {status}"),
         Err(e) => eprintln!("[wifi] iw set power_save {mode} failed: {e}"),
     }
+}
+
+/// Returns true when a raw NUL-separated kernel uevent represents a meaningful `power_supply`
+/// change (ignoring periodic `battery` + `Discharging` heartbeat broadcasts).
+pub fn is_interesting_power_uevent(raw: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(raw).replace('\0', "\n");
+    if !text.contains("SUBSYSTEM=power_supply") {
+        return false;
+    }
+    let is_discharging_battery = text.contains("POWER_SUPPLY_NAME=battery\n")
+        && text.contains("POWER_SUPPLY_STATUS=Discharging\n");
+    !is_discharging_battery
+}
+
+/// Listen on `NETLINK_KOBJECT_UEVENT` for dock/charger attach & detach events (<100 ms latency)
+/// so `orb-watch` can slow periodic sysfs polling to 60 s in Deep Idle without delaying dock wake.
+#[cfg(target_os = "linux")]
+pub fn spawn_power_uevent_watcher() -> tokio::sync::mpsc::Receiver<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let _ = std::thread::Builder::new()
+        .name("power-uevent".into())
+        .spawn(move || {
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_NETLINK,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    libc::NETLINK_KOBJECT_UEVENT,
+                )
+            };
+            if fd < 0 {
+                eprintln!(
+                    "[power] netlink uevent socket failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                return;
+            }
+            let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            sa.nl_family = libc::AF_NETLINK as _;
+            sa.nl_groups = 1;
+            let rc = unsafe {
+                libc::bind(
+                    fd,
+                    &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if rc < 0 {
+                eprintln!(
+                    "[power] netlink uevent bind failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                unsafe { libc::close(fd) };
+                return;
+            }
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                };
+                if n <= 0 {
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if is_interesting_power_uevent(&buf[..n as usize]) {
+                    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = tx.try_send(()) {
+                        break;
+                    }
+                }
+            }
+            unsafe { libc::close(fd) };
+        });
+    rx
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_power_uevent_watcher() -> tokio::sync::mpsc::Receiver<()> {
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    rx
 }
 
 fn read_int(path: &str) -> Option<i64> {
@@ -267,5 +360,20 @@ mod tests {
         assert_eq!(parse_ble_status_str(json, 1764650005000), (true, true, true));
         assert_eq!(parse_ble_status_str(json, 1764650060000), (false, true, false));
         assert_eq!(parse_ble_status_str("not-json", 1764650005000), (false, false, false));
+    }
+
+    #[test]
+    fn filters_power_supply_uevents() {
+        let dock = b"change@/devices/power_supply/ac\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=ac\0POWER_SUPPLY_ONLINE=1\0";
+        assert!(is_interesting_power_uevent(dock));
+
+        let bat_charging = b"change@/devices/power_supply/battery\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=battery\0POWER_SUPPLY_STATUS=Charging\0";
+        assert!(is_interesting_power_uevent(bat_charging));
+
+        let bat_heartbeat = b"change@/devices/power_supply/battery\0SUBSYSTEM=power_supply\0POWER_SUPPLY_NAME=battery\0POWER_SUPPLY_STATUS=Discharging\0";
+        assert!(!is_interesting_power_uevent(bat_heartbeat));
+
+        let other = b"change@/devices/platform/foo\0SUBSYSTEM=platform\0";
+        assert!(!is_interesting_power_uevent(other));
     }
 }

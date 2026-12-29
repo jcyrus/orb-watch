@@ -3,6 +3,7 @@ pub mod ble_relay;
 pub mod gemini_live;
 pub mod gemini_rest;
 pub mod groq;
+pub mod vad;
 
 #[derive(Debug)]
 pub enum AiEvent {

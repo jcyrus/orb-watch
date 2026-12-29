@@ -4,9 +4,10 @@ use crate::{
         power::PowerState,
         switches::{
             ble_is_enabled, ble_status_label, deep_idle_enabled, gps_hub_enabled,
-            gps_status_label, nfc_status_label, set_ble_enabled, set_deep_idle_enabled,
-            set_gps_hub_enabled, set_ssh_enabled, ssh_enabled, toggle_power_saver, wlan_ip_label,
-            PowerSaverSnapshot,
+            gps_status_label, nfc_enabled, nfc_status_label, set_ble_enabled,
+            set_deep_idle_enabled, set_gps_hub_enabled, set_nfc_enabled, set_ssh_enabled,
+            set_suspend_ram_enabled, ssh_enabled, suspend_ram_enabled, toggle_power_saver,
+            wlan_ip_label, PowerSaverSnapshot,
         },
     },
     wifi::{self, Network},
@@ -50,6 +51,8 @@ pub struct SavedPrefs {
     pub wrist_sleep_secs: u64,
     #[serde(default = "default_true")]
     pub haptics_enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_idle_enabled: bool,
     #[serde(default)]
     pub power_saver: Option<PowerSaverSnapshot>,
 }
@@ -59,15 +62,17 @@ pub struct RuntimePrefs {
     pub translate_pair: usize,
     pub translate_voice: bool,
     pub haptics_enabled: bool,
+    pub auto_idle_enabled: bool,
     pub power_saver: Option<PowerSaverSnapshot>,
 }
 
 impl RuntimePrefs {
-    pub fn from_config(_c: &Config, translate_pair: usize, translate_voice: bool) -> Self {
+    pub fn from_config(c: &Config, translate_pair: usize, translate_voice: bool) -> Self {
         Self {
             translate_pair,
             translate_voice,
             haptics_enabled: true,
+            auto_idle_enabled: c.idle.enabled,
             power_saver: None,
         }
     }
@@ -86,6 +91,7 @@ fn parse_prefs_str(raw: &str) -> Option<SavedPrefs> {
             translate_voice: true,
             wrist_sleep_secs: 10,
             haptics_enabled: true,
+            auto_idle_enabled: true,
             power_saver: None,
         });
     }
@@ -103,6 +109,7 @@ pub fn load(c: &mut Config) -> RuntimePrefs {
             prefs.translate_pair = p.translate_pair;
             prefs.translate_voice = p.translate_voice;
             prefs.haptics_enabled = p.haptics_enabled;
+            prefs.auto_idle_enabled = p.auto_idle_enabled;
             prefs.power_saver = p.power_saver;
         }
     }
@@ -118,6 +125,7 @@ pub fn save_prefs(c: &Config, prefs: &RuntimePrefs) -> bool {
         translate_voice: prefs.translate_voice,
         wrist_sleep_secs: c.display.wrist_sleep_secs,
         haptics_enabled: prefs.haptics_enabled,
+        auto_idle_enabled: prefs.auto_idle_enabled,
         power_saver: prefs.power_saver.clone(),
     };
     let Ok(data) = serde_json::to_string(&payload) else {
@@ -347,7 +355,7 @@ impl Menu {
             }
             Page::HardwareInfo(origin) => {
                 self.cursor = match origin {
-                    InfoOrigin::Hardware => 7,
+                    InfoOrigin::Hardware => 10,
                     InfoOrigin::System => 0,
                 };
                 self.page = match origin {
@@ -420,7 +428,7 @@ impl Menu {
     fn current_list_len(&self) -> usize {
         match self.page {
             Page::Home => 6,
-            Page::Hardware => 8,
+            Page::Hardware => 11,
             Page::Display => 3,
             Page::Bluetooth => 2,
             Page::System => 2,
@@ -451,7 +459,7 @@ impl Menu {
                 self.cursor = (self.cursor as i32 + step).rem_euclid(97) as usize;
             }
             Page::HardwareInfo(_) => {
-                let max_scroll = 3;
+                let max_scroll = 6;
                 self.cursor = (self.cursor as i32 + step).clamp(0, max_scroll) as usize;
             }
             Page::Dial { kind, .. } => match kind {
@@ -491,6 +499,9 @@ impl Menu {
                 }
                 if gps_hub_enabled() {
                     active_radios.push("GPS");
+                }
+                if nfc_enabled() {
+                    active_radios.push("NFC");
                 }
                 let hw_sub = if saver_on {
                     "Power Saver on".to_string()
@@ -571,9 +582,12 @@ impl Menu {
                 let wifi_on = wifi::is_enabled();
                 let bt_on = ble_is_enabled();
                 let gps_on = gps_hub_enabled();
+                let nfc_on = nfc_enabled();
                 let ssh_on = ssh_enabled();
                 let haptics_on = prefs.haptics_enabled;
+                let auto_idle_on = prefs.auto_idle_enabled;
                 let deep_on = deep_idle_enabled();
+                let mem_sleep_on = suspend_ram_enabled();
 
                 SettingsView::List {
                     section: "HARDWARE & POWER".into(),
@@ -587,6 +601,18 @@ impl Menu {
                             },
                             control: RowControl::Toggle {
                                 on: saver_on,
+                                accent: AMBER,
+                            },
+                        },
+                        SettingsRow {
+                            title: "Auto-Idle".into(),
+                            subtitle: if auto_idle_on {
+                                format!("Radios sleep {}s", c.idle.radio_sleep_secs)
+                            } else {
+                                "Off".into()
+                            },
+                            control: RowControl::Toggle {
+                                on: auto_idle_on,
                                 accent: AMBER,
                             },
                         },
@@ -617,6 +643,14 @@ impl Menu {
                             subtitle: gps_status_label().into(),
                             control: RowControl::Toggle {
                                 on: gps_on,
+                                accent: TEAL,
+                            },
+                        },
+                        SettingsRow {
+                            title: "NFC".into(),
+                            subtitle: nfc_status_label().into(),
+                            control: RowControl::Toggle {
+                                on: nfc_on,
                                 accent: TEAL,
                             },
                         },
@@ -653,6 +687,18 @@ impl Menu {
                             },
                             control: RowControl::Toggle {
                                 on: deep_on,
+                                accent: AMBER,
+                            },
+                        },
+                        SettingsRow {
+                            title: "Deep Sleep (RAM)".into(),
+                            subtitle: if mem_sleep_on {
+                                "Mem sleep (btn wake)".into()
+                            } else {
+                                "Off (runtime idle)".into()
+                            },
+                            control: RowControl::Toggle {
+                                on: mem_sleep_on,
                                 accent: AMBER,
                             },
                         },
@@ -741,8 +787,20 @@ impl Menu {
                 } else {
                     "Unknown".into()
                 };
+                let idle_label = if power.idle_label.is_empty() {
+                    "Active"
+                } else {
+                    power.idle_label
+                };
+                let current_label = match power.current_ma {
+                    Some(ma) => format!("{ma} mA"),
+                    None => "N/A".into(),
+                };
                 let rows = vec![
                     ("Battery".into(), bat),
+                    ("Current".into(), current_label),
+                    ("Idle".into(), idle_label.into()),
+                    ("RAM Sleeps".into(), power.ram_sleeps.to_string()),
                     ("NFC".into(), nfc_status_label().into()),
                     ("GPS / Hub".into(), gps_status_label().into()),
                     ("Wi-Fi IP".into(), wlan_ip_label()),
@@ -905,6 +963,11 @@ impl Menu {
                     ActionOutcome::Toggled
                 }
                 1 => {
+                    prefs.auto_idle_enabled = !prefs.auto_idle_enabled;
+                    save_prefs(c, prefs);
+                    ActionOutcome::Toggled
+                }
+                2 => {
                     let target = !wifi::is_enabled();
                     if wifi::set_enabled(target).is_err() {
                         self.msg_title = "WI-FI".into();
@@ -915,7 +978,7 @@ impl Menu {
                         ActionOutcome::Toggled
                     }
                 }
-                2 => {
+                3 => {
                     let target = !ble_is_enabled();
                     if !set_ble_enabled(target) {
                         self.msg_title = "BLUETOOTH".into();
@@ -926,7 +989,7 @@ impl Menu {
                         ActionOutcome::Toggled
                     }
                 }
-                3 => {
+                4 => {
                     let target = !gps_hub_enabled();
                     if !set_gps_hub_enabled(target) {
                         self.msg_title = "GPS & SENSORS".into();
@@ -937,7 +1000,18 @@ impl Menu {
                         ActionOutcome::Toggled
                     }
                 }
-                4 => {
+                5 => {
+                    let target = !nfc_enabled();
+                    if !set_nfc_enabled(target) {
+                        self.msg_title = "NFC".into();
+                        self.note = "NFC toggle failed".into();
+                        self.page = Page::Message;
+                        ActionOutcome::None
+                    } else {
+                        ActionOutcome::Toggled
+                    }
+                }
+                6 => {
                     let target = !ssh_enabled();
                     if !set_ssh_enabled(target) {
                         self.msg_title = "SSH SERVER".into();
@@ -948,16 +1022,27 @@ impl Menu {
                         ActionOutcome::Toggled
                     }
                 }
-                5 => {
+                7 => {
                     prefs.haptics_enabled = !prefs.haptics_enabled;
                     save_prefs(c, prefs);
                     ActionOutcome::Toggled
                 }
-                6 => {
+                8 => {
                     let target = !deep_idle_enabled();
                     if !set_deep_idle_enabled(target) {
                         self.msg_title = "DEEP IDLE".into();
                         self.note = "Deep Idle failed".into();
+                        self.page = Page::Message;
+                        ActionOutcome::None
+                    } else {
+                        ActionOutcome::Toggled
+                    }
+                }
+                9 => {
+                    let target = !suspend_ram_enabled();
+                    if !set_suspend_ram_enabled(target) {
+                        self.msg_title = "DEEP SLEEP".into();
+                        self.note = "Toggle failed".into();
                         self.page = Page::Message;
                         ActionOutcome::None
                     } else {
@@ -1237,10 +1322,12 @@ mod tests {
             translate_voice: true,
             wrist_sleep_secs: 5,
             haptics_enabled: false,
+            auto_idle_enabled: false,
             power_saver: Some(PowerSaverSnapshot {
                 wifi_enabled: true,
                 ble_enabled: true,
                 gps_enabled: false,
+                nfc_enabled: true,
                 ssh_enabled: true,
                 wrist_brightness: 110,
                 wrist_sleep_secs: 10,

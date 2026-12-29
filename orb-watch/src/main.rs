@@ -9,23 +9,32 @@ mod ui;
 mod wifi;
 
 use crate::ai::gemini_live::TurnOptions;
+use crate::ai::vad::{EndpointSignal, SpeechEndpointer, VadConfig};
 use crate::ai::AiEvent;
 use crate::apps::{AppId, DrawerState};
 use crate::config::{Config, DEFAULT_CONFIG_PATH};
 use crate::hw::audio::{MicCapture, PlaybackMode, SpeakerPlayer};
 use crate::hw::fb::Framebuffer;
 use crate::hw::input::{spawn_input_watchers, InputEvent};
+use crate::hw::nfc::{
+    load_card_deck, save_card_deck, KeyCardUiState, NfcEvent, NfcSession,
+};
+use crate::hw::idle::{
+    enter_mem_suspend, has_active_ssh_session, resume_radios_from_idle, suspend_radios_for_idle,
+    IdleAction, IdleInputs, IdlePolicy,
+};
 use crate::hw::power::{
-    battery_level, graceful_poweroff, read_power_state, set_wifi_power_save, vibrate_ms,
-    vibrate_ui_ms, BatteryLevel, PowerState,
+    battery_level, graceful_poweroff, read_power_state, set_wifi_power_save,
+    spawn_power_uevent_watcher, vibrate_ms, vibrate_ui_ms, BatteryLevel, PowerState,
 };
 use crate::hw::switches::{
     apply_deep_idle, ble_is_enabled, deep_idle_enabled, force_gps_standby, gps_hub_enabled,
-    set_ble_enabled, set_gps_hub_enabled, toggle_power_saver,
+    nfc_enabled, set_ble_enabled, set_gps_hub_enabled, suspend_ram_enabled, toggle_power_saver,
 };
 use crate::settings::ActionOutcome;
-use crate::translate::{SilenceGate, TranslateOutput, TranslatePhase, TranslatorState};
+use crate::translate::{TranslateOutput, TranslatePhase, TranslatorState};
 use crate::ui::drawer::DrawerHit;
+use crate::ui::nfc::KeyCardHit;
 use crate::ui::settings::SettingsHit;
 use crate::ui::shade::ShadeHit;
 use crate::ui::translate::TranslateHit;
@@ -47,6 +56,7 @@ enum ActiveTurnKind {
 }
 
 const MAX_TURN_MIC_BYTES: usize = 960_000; // 30s @ 16 kHz mono S16_LE
+const TOP_TAP_THRESHOLD: Duration = Duration::from_millis(350);
 
 struct TurnRuntime {
     ptt_mic: Option<MicCapture>,
@@ -59,7 +69,8 @@ struct TurnRuntime {
     speaker_done_rx: Option<oneshot::Receiver<()>>,
     playback_mode: PlaybackMode,
     active_turn: Option<ActiveTurnKind>,
-    silence_gate: Option<SilenceGate>,
+    endpointer: Option<SpeechEndpointer>,
+    top_pressed_at: Option<Instant>,
     turn_got_audio: bool,
     ai_turn_done: bool,
     finish_was_translate: bool,
@@ -79,7 +90,8 @@ impl TurnRuntime {
             speaker_done_rx: None,
             playback_mode: PlaybackMode::default(),
             active_turn: None,
-            silence_gate: None,
+            endpointer: None,
+            top_pressed_at: None,
             turn_got_audio: false,
             ai_turn_done: false,
             finish_was_translate: false,
@@ -93,6 +105,18 @@ impl TurnRuntime {
             || self.speaker_done_rx.is_some()
             || self.ai_events_rx.is_some()
             || self.ai_task.is_some()
+    }
+
+    fn is_auto_stop(&self) -> bool {
+        self.endpointer
+            .as_ref()
+            .is_some_and(SpeechEndpointer::auto_stop)
+    }
+
+    fn enable_auto_stop(&mut self) {
+        if let Some(ep) = self.endpointer.as_mut() {
+            ep.set_auto_stop(true);
+        }
     }
 
     async fn abort_all(&mut self) {
@@ -114,7 +138,8 @@ impl TurnRuntime {
         }
         self.ai_events_rx = None;
         self.active_turn = None;
-        self.silence_gate = None;
+        self.endpointer = None;
+        self.top_pressed_at = None;
         self.turn_got_audio = false;
         self.ai_turn_done = false;
         self.finish_was_translate = false;
@@ -128,9 +153,8 @@ async fn main() -> Result<()> {
     let mut cfg = Config::load(DEFAULT_CONFIG_PATH)?;
     let mut prefs = settings::load(&mut cfg);
     force_gps_standby();
-    if deep_idle_enabled() {
-        apply_deep_idle(true);
-    }
+    hw::nfc::force_nfc_power_off();
+    apply_deep_idle(deep_idle_enabled());
 
     let mut drawer = DrawerState::default();
     let mut translator = TranslatorState::new(prefs.translate_voice);
@@ -146,14 +170,25 @@ async fn main() -> Result<()> {
     let mut quick_focus: Option<usize> = None;
     let mut settling: Option<ui::shade::Settle> = None;
     let mut level_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>> = None;
+    let (nfc_tx, mut nfc_rx) = mpsc::unbounded_channel::<NfcEvent>();
+    let mut nfc_session: Option<NfcSession> = None;
+    let mut key_card = KeyCardUiState::new(load_card_deck());
+    let mut last_nfc_buzz = Instant::now() - Duration::from_secs(5);
     let mut menu = settings::Menu::default();
     let mut timer: Option<Instant> = None;
     let (mut updates, mut incoming) = mpsc::unbounded_channel();
     let mut fb = Framebuffer::open("/dev/fb0")?;
-    let mut renderer = Renderer::new(&cfg.display.font_path, &cfg.display.fallback_font_path);
+    let mut renderer = Renderer::new(
+        &cfg.display.font_path,
+        &cfg.display.fallback_font_path,
+        &cfg.display.medium_font_path,
+    );
     let mut input_rx = spawn_input_watchers();
 
     let mut power = read_power_state();
+    let mut idle = IdlePolicy::new();
+    let mut power_uevent_rx = spawn_power_uevent_watcher();
+    let mut last_dock_ntp_sync: Option<Instant> = None;
     let mut face = if cfg.display.default_face == "analog" {
         ClockFace::Analog
     } else {
@@ -187,7 +222,8 @@ async fn main() -> Result<()> {
     });
     sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
 
-    let mut power_interval = tokio::time::interval(Duration::from_secs(2));
+    let mut next_power_tick = Instant::now() + Duration::from_secs(2);
+    let mut power_event_now = false;
 
     loop {
         if !matches!(view, ScreenView::Level(_)) {
@@ -196,6 +232,12 @@ async fn main() -> Result<()> {
                 let _ = t.await;
             }
             while level_rx.try_recv().is_ok() {}
+        }
+        if !matches!(view, ScreenView::KeyCard) {
+            if let Some(s) = nfc_session.take() {
+                s.stop();
+            }
+            while nfc_rx.try_recv().is_ok() {}
         }
         let now = Instant::now();
         if !matches!(view, ScreenView::Quick { .. }) {
@@ -236,6 +278,7 @@ async fn main() -> Result<()> {
                 {
                     Some(last_clock_draw + Duration::from_millis(50))
                 }
+                ScreenView::KeyCard => Some(last_clock_draw + Duration::from_millis(150)),
                 _ => None,
             }
         };
@@ -253,6 +296,34 @@ async fn main() -> Result<()> {
         tokio::select! {
             Some(point) = level_rx.recv(), if matches!(view, ScreenView::Level(_)) => {
                 view = ScreenView::Level(Some(point));
+                dirty = true;
+            }
+            Some(nfc_ev) = nfc_rx.recv(), if matches!(view, ScreenView::KeyCard) => {
+                match nfc_ev {
+                    NfcEvent::Ready => {
+                        key_card.ready = true;
+                        key_card.error = None;
+                    }
+                    NfcEvent::Field(on) => {
+                        key_card.field_on = on;
+                        if on {
+                            last_activity = Instant::now();
+                        }
+                    }
+                    NfcEvent::Shared => {
+                        key_card.share_count = key_card.share_count.saturating_add(1);
+                        key_card.shared_until = Some(Instant::now() + Duration::from_secs(3));
+                        last_activity = Instant::now();
+                        if last_nfc_buzz.elapsed() >= Duration::from_millis(1200) {
+                            vibrate_ui_ms(80, prefs.haptics_enabled);
+                            last_nfc_buzz = Instant::now();
+                        }
+                    }
+                    NfcEvent::Error(err) => {
+                        key_card.error = Some(err);
+                        key_card.ready = false;
+                    }
+                }
                 dirty = true;
             }
             _ = async { level_task.as_mut().unwrap().await }, if level_task.is_some() => {
@@ -291,6 +362,11 @@ async fn main() -> Result<()> {
                     } else {
                         cfg.display.wrist_brightness
                     });
+                    if matches!(ev, InputEvent::TopDown) {
+                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                    } else {
+                        idle.on_clock_peek();
+                    }
                     dirty = true;
                 }
                 if shutdown_at.is_some() {
@@ -336,6 +412,7 @@ async fn main() -> Result<()> {
                             let reveal = (shade_origin + dy).clamp(0, 360);
                             if shade_origin == 0 {
                                 quick_focus = None;
+                                wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                             }
                             view = ScreenView::Quick {
                                 reveal,
@@ -377,6 +454,7 @@ async fn main() -> Result<()> {
                         // Swipe up on Clock -> App Drawer
                         if matches!(view, ScreenView::Clock(_)) && dy < -40 && dy.abs() > dx {
                             bottom_sleep_deadline = None;
+                            wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                             view = ScreenView::Drawer { selected: drawer.selected };
                             dirty = true;
                             continue;
@@ -384,6 +462,12 @@ async fn main() -> Result<()> {
                         // Swipe down on Drawer -> Clock
                         if matches!(view, ScreenView::Drawer { .. }) && dy > 40 && dy.abs() > dx {
                             view = ScreenView::Clock(face);
+                            dirty = true;
+                            continue;
+                        }
+                        // Swipe down on KeyCard -> return
+                        if matches!(view, ScreenView::KeyCard) && dy > 40 && dy.abs() > dx {
+                            view = return_view(app_origin, face, &drawer);
                             dirty = true;
                             continue;
                         }
@@ -399,7 +483,12 @@ async fn main() -> Result<()> {
                                     ShadeHit::Wifi => {
                                         let target = !wifi::is_enabled();
                                         let _ = wifi::set_enabled(target);
+                                        if target {
+                                            wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                                        }
                                         power = read_power_state();
+                                        power.idle_label = idle.tier().label();
+                                        power.ram_sleeps = idle.suspend_count();
                                         vibrate_ui_ms(18, prefs.haptics_enabled);
                                         quick_focus = Some(0);
                                         view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
@@ -407,7 +496,12 @@ async fn main() -> Result<()> {
                                     ShadeHit::Bluetooth => {
                                         let target = !ble_is_enabled();
                                         let _ = set_ble_enabled(target);
+                                        if target {
+                                            wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                                        }
                                         power = read_power_state();
+                                        power.idle_label = idle.tier().label();
+                                        power.ram_sleeps = idle.suspend_count();
                                         vibrate_ui_ms(18, prefs.haptics_enabled);
                                         quick_focus = Some(1);
                                         view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
@@ -479,7 +573,12 @@ async fn main() -> Result<()> {
                                 }
                                 ActionOutcome::Toggled => {
                                     vibrate_ui_ms(18, prefs.haptics_enabled);
+                                    if wifi::is_enabled() || ble_is_enabled() {
+                                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                                    }
                                     power = read_power_state();
+                                    power.idle_label = idle.tier().label();
+                                    power.ram_sleeps = idle.suspend_count();
                                     fb.set_brightness(if power.docked && !dock_bright {
                                         cfg.display.dock_brightness
                                     } else {
@@ -531,12 +630,14 @@ async fn main() -> Result<()> {
                                 app_origin = AppOrigin::Drawer;
                                 match app {
                                     AppId::Translate => {
+                                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                                         if !power.wifi_up && power.ble_up {
                                             ai::ble_relay::warm_ble_link();
                                         }
                                         view = ScreenView::Translate;
                                     }
                                     AppId::Assistant => {
+                                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                                         if !power.wifi_up && power.ble_up {
                                             ai::ble_relay::warm_ble_link();
                                         }
@@ -557,7 +658,23 @@ async fn main() -> Result<()> {
                                             view = ScreenView::Level(None);
                                         }
                                     }
+                                    AppId::KeyCard => {
+                                        if !nfc_enabled() {
+                                            view = ScreenView::Notice {
+                                                title: "NFC CARD".into(),
+                                                body: "NFC is off".into(),
+                                                hint: "Enable in Settings".into(),
+                                            };
+                                        } else {
+                                            key_card.deck = load_card_deck();
+                                            key_card.share_count = 0;
+                                            key_card.shared_until = None;
+                                            restart_nfc(&mut nfc_session, &mut key_card, &nfc_tx);
+                                            view = ScreenView::KeyCard;
+                                        }
+                                    }
                                     AppId::Settings => {
+                                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                                         menu.close();
                                         (updates, incoming) = mpsc::unbounded_channel();
                                         view = ScreenView::Settings(menu.view(&cfg, &prefs, &power));
@@ -600,9 +717,13 @@ async fn main() -> Result<()> {
                                                     &mut rt,
                                                     &mut translator,
                                                     &mut view,
+                                                    face,
+                                                    &power,
                                                     &cfg.audio.audio_ctl,
                                                     expect_voice,
                                                     prefs.haptics_enabled,
+                                                    &mut wifi_power_save,
+                                                    &mut transient_banner,
                                                 )
                                                 .await;
                                             }
@@ -613,12 +734,14 @@ async fn main() -> Result<()> {
                                                 settings::save_prefs(&cfg, &prefs);
                                             }
                                             TranslatePhase::Idle | TranslatePhase::Error => {
+                                                let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
                                                 start_translate_turn(
                                                     &cfg,
                                                     &power,
                                                     batt_level,
                                                     true,
                                                     prefs.haptics_enabled,
+                                                    radios_idled,
                                                     &mut translator,
                                                     &mut rt,
                                                     &mut fb,
@@ -628,6 +751,104 @@ async fn main() -> Result<()> {
                                                 .await;
                                             }
                                             _ => {}
+                                        }
+                                    }
+                                }
+                                dirty = true;
+                            }
+                            continue;
+                        }
+
+                        if matches!(view, ScreenView::Transcript { .. }) {
+                            let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
+                            start_assistant_turn(
+                                &cfg,
+                                &power,
+                                batt_level,
+                                true,
+                                prefs.haptics_enabled,
+                                radios_idled,
+                                &mut rt,
+                                &mut last_reply,
+                                &mut view,
+                                &mut fb,
+                                &mut wifi_power_save,
+                                &mut error_until,
+                                &mut transient_banner,
+                                &mut bottom_sleep_deadline,
+                            )
+                            .await;
+                            dirty = true;
+                            continue;
+                        }
+
+                        if matches!(view, ScreenView::Ai { .. }) {
+                            if matches!(view, ScreenView::Ai { phase: AiPhase::Listening { hands_free: true }, .. }) {
+                                stop_mic_for_reply(
+                                    &mut rt,
+                                    &mut translator,
+                                    &mut view,
+                                    face,
+                                    &power,
+                                    &cfg.audio.audio_ctl,
+                                    true,
+                                    prefs.haptics_enabled,
+                                    &mut wifi_power_save,
+                                    &mut transient_banner,
+                                )
+                                .await;
+                                dirty = true;
+                            } else if matches!(view, ScreenView::Ai { phase: AiPhase::Error, .. }) {
+                                let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
+                                start_assistant_turn(
+                                    &cfg,
+                                    &power,
+                                    batt_level,
+                                    true,
+                                    prefs.haptics_enabled,
+                                    radios_idled,
+                                    &mut rt,
+                                    &mut last_reply,
+                                    &mut view,
+                                    &mut fb,
+                                    &mut wifi_power_save,
+                                    &mut error_until,
+                                    &mut transient_banner,
+                                    &mut bottom_sleep_deadline,
+                                )
+                                .await;
+                                dirty = true;
+                            }
+                            continue;
+                        }
+
+                        if matches!(view, ScreenView::KeyCard) {
+                            if let Some(hit) = ui::nfc::hit_test(ex, ey) {
+                                match hit {
+                                    KeyCardHit::TopPill => {
+                                        step_nfc_card(
+                                            &mut key_card,
+                                            &nfc_session,
+                                            -1,
+                                            prefs.haptics_enabled,
+                                        );
+                                    }
+                                    KeyCardHit::BottomPill => {
+                                        if key_card.deck.cards.len() > 1 {
+                                            step_nfc_card(
+                                                &mut key_card,
+                                                &nfc_session,
+                                                1,
+                                                prefs.haptics_enabled,
+                                            );
+                                        } else {
+                                            view = return_view(app_origin, face, &drawer);
+                                        }
+                                    }
+                                    KeyCardHit::Center => {
+                                        if key_card.error.is_some() {
+                                            vibrate_ui_ms(18, prefs.haptics_enabled);
+                                            restart_nfc(&mut nfc_session, &mut key_card, &nfc_tx);
                                         }
                                     }
                                 }
@@ -646,8 +867,11 @@ async fn main() -> Result<()> {
                     e => e,
                 };
 
-                // Bubble Level & Notice
-                if matches!(view, ScreenView::Level(_) | ScreenView::Notice { .. })
+                // Bubble Level, KeyCard & Notice
+                if matches!(
+                    view,
+                    ScreenView::Level(_) | ScreenView::Notice { .. } | ScreenView::KeyCard
+                ) && !was_off
                     && matches!(ev, InputEvent::BottomUp)
                 {
                     view = return_view(app_origin, face, &drawer);
@@ -674,11 +898,14 @@ async fn main() -> Result<()> {
                         }
                         InputEvent::TopDown => {
                             // Global hardware PTT shortcut for AI Assistant
+                            let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
                             start_assistant_turn(
                                 &cfg,
                                 &power,
                                 batt_level,
+                                false,
                                 prefs.haptics_enabled,
+                                radios_idled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -713,7 +940,12 @@ async fn main() -> Result<()> {
                                 }
                                 ActionOutcome::Toggled => {
                                     vibrate_ui_ms(18, prefs.haptics_enabled);
+                                    if wifi::is_enabled() || ble_is_enabled() {
+                                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                                    }
                                     power = read_power_state();
+                                    power.idle_label = idle.tier().label();
+                                    power.ram_sleeps = idle.suspend_count();
                                 }
                                 ActionOutcome::Saved => {
                                     vibrate_ui_ms(15, prefs.haptics_enabled);
@@ -742,11 +974,14 @@ async fn main() -> Result<()> {
                         }
                         InputEvent::TopDown => {
                             menu.close();
+                            let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
                             start_assistant_turn(
                                 &cfg,
                                 &power,
                                 batt_level,
+                                false,
                                 prefs.haptics_enabled,
+                                radios_idled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -774,13 +1009,31 @@ async fn main() -> Result<()> {
                 // General screens: Clock, Drawer, Translate, Ai, Transcript
                 match ev {
                     InputEvent::TopDown => {
-                        if matches!(view, ScreenView::Translate) {
+                        if rt.ptt_mic.is_some() && rt.is_auto_stop() {
+                            let expect_voice = rt.active_turn != Some(ActiveTurnKind::Translate)
+                                || translator.output == TranslateOutput::Voice;
+                            stop_mic_for_reply(
+                                &mut rt,
+                                &mut translator,
+                                &mut view,
+                                face,
+                                &power,
+                                &cfg.audio.audio_ctl,
+                                expect_voice,
+                                prefs.haptics_enabled,
+                                &mut wifi_power_save,
+                                &mut transient_banner,
+                            )
+                            .await;
+                        } else if matches!(view, ScreenView::Translate) {
+                            let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
                             start_translate_turn(
                                 &cfg,
                                 &power,
                                 batt_level,
                                 false,
                                 prefs.haptics_enabled,
+                                radios_idled,
                                 &mut translator,
                                 &mut rt,
                                 &mut fb,
@@ -789,11 +1042,14 @@ async fn main() -> Result<()> {
                             )
                             .await;
                         } else {
+                            let radios_idled = can_cold_wake_radios(&mut idle, &mut next_power_tick);
                             start_assistant_turn(
                                 &cfg,
                                 &power,
                                 batt_level,
+                                false,
                                 prefs.haptics_enabled,
+                                radios_idled,
                                 &mut rt,
                                 &mut last_reply,
                                 &mut view,
@@ -809,18 +1065,35 @@ async fn main() -> Result<()> {
                     }
                     InputEvent::TopUp => {
                         if rt.ptt_mic.is_some() {
-                            let expect_voice = rt.active_turn != Some(ActiveTurnKind::Translate)
-                                || translator.output == TranslateOutput::Voice;
-                            stop_mic_for_reply(
-                                &mut rt,
-                                &mut translator,
-                                &mut view,
-                                &cfg.audio.audio_ctl,
-                                expect_voice,
-                                prefs.haptics_enabled,
-                            )
-                            .await;
-                            dirty = true;
+                            let pressed_at = rt.top_pressed_at.take();
+                            if rt.is_auto_stop() {
+                                // Ignore stray release while already in hands-free listening
+                            } else if pressed_at.is_some_and(|t| t.elapsed() < TOP_TAP_THRESHOLD) {
+                                rt.enable_auto_stop();
+                                if rt.active_turn == Some(ActiveTurnKind::Translate) {
+                                    translator.phase = TranslatePhase::Listening { tap_mode: true };
+                                } else if let ScreenView::Ai { phase, .. } = &mut view {
+                                    *phase = AiPhase::Listening { hands_free: true };
+                                }
+                                dirty = true;
+                            } else {
+                                let expect_voice = rt.active_turn != Some(ActiveTurnKind::Translate)
+                                    || translator.output == TranslateOutput::Voice;
+                                stop_mic_for_reply(
+                                    &mut rt,
+                                    &mut translator,
+                                    &mut view,
+                                    face,
+                                    &power,
+                                    &cfg.audio.audio_ctl,
+                                    expect_voice,
+                                    prefs.haptics_enabled,
+                                    &mut wifi_power_save,
+                                    &mut transient_banner,
+                                )
+                                .await;
+                                dirty = true;
+                            }
                         }
                     }
                     InputEvent::BottomUp => {
@@ -860,7 +1133,10 @@ async fn main() -> Result<()> {
                             app_origin = AppOrigin::Clock;
                             view = match view {
                                 ScreenView::Transcript { .. } => ScreenView::Clock(face),
-                                _ => ScreenView::Transcript { scroll: 0 },
+                                _ => {
+                                    wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
+                                    ScreenView::Transcript { scroll: 0 }
+                                }
                             };
                             dirty = true;
                         } else if matches!(view, ScreenView::Ai { .. } | ScreenView::Transcript { .. }) {
@@ -936,6 +1212,14 @@ async fn main() -> Result<()> {
                                 quick_focus = Some(next);
                                 *focus = quick_focus;
                             }
+                            ScreenView::KeyCard => {
+                                step_nfc_card(
+                                    &mut key_card,
+                                    &nfc_session,
+                                    delta,
+                                    prefs.haptics_enabled,
+                                );
+                            }
                             ScreenView::Level(_)
                             | ScreenView::Notice { .. }
                             | ScreenView::Settings(_)
@@ -946,6 +1230,7 @@ async fn main() -> Result<()> {
                     }
                     InputEvent::TouchDown if !was_off && matches!(view, ScreenView::Clock(_)) => {
                         bottom_sleep_deadline = None;
+                        wake_radios_if_needed(&mut idle, Instant::now(), &mut next_power_tick);
                         view = ScreenView::Drawer { selected: drawer.selected };
                         dirty = true;
                     }
@@ -970,37 +1255,69 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Forward live mic audio chunks to the active AI / Translator task
+            // Forward live mic audio chunks through the shared adaptive VAD endpointer
             Some(chunk) = async {
                 match rt.ptt_mic_rx.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                match rt.active_turn {
-                    Some(ActiveTurnKind::Translate) => {
-                        translator.rms = chunk.rms;
-                        if let Some(gate) = rt.silence_gate.as_mut() {
-                            for pcm in gate.push(chunk.pcm_16k_mono, chunk.rms) {
-                                if rt.ptt_audio_bytes + pcm.len() <= MAX_TURN_MIC_BYTES {
-                                    rt.ptt_audio_bytes += pcm.len();
-                                    if let Some(tx) = rt.ptt_audio_tx.as_ref() {
-                                        let _ = tx.send(pcm);
-                                    }
-                                }
+                let is_translate = rt.active_turn == Some(ActiveTurnKind::Translate);
+                if is_translate {
+                    translator.rms = chunk.rms;
+                } else if let ScreenView::Ai { rms, .. } = &mut view {
+                    *rms = chunk.rms;
+                }
+
+                let out = rt
+                    .endpointer
+                    .as_mut()
+                    .map(|ep| ep.push(chunk.pcm_16k_mono, chunk.rms));
+                if let Some(out) = out {
+                    let mut hit_cap = false;
+                    for pcm in out.chunks {
+                        if rt.ptt_audio_bytes + pcm.len() <= MAX_TURN_MIC_BYTES {
+                            rt.ptt_audio_bytes += pcm.len();
+                            if let Some(tx) = rt.ptt_audio_tx.as_ref() {
+                                let _ = tx.send(pcm);
                             }
+                        } else {
+                            hit_cap = true;
+                            break;
                         }
                     }
-                    _ => {
-                        if let ScreenView::Ai { rms, .. } = &mut view {
-                            *rms = chunk.rms;
-                        }
-                        if rt.ptt_audio_bytes + chunk.pcm_16k_mono.len() <= MAX_TURN_MIC_BYTES {
-                            rt.ptt_audio_bytes += chunk.pcm_16k_mono.len();
-                            if let Some(tx) = rt.ptt_audio_tx.as_ref() {
-                                let _ = tx.send(chunk.pcm_16k_mono);
-                            }
-                        }
+                    if out.signal == EndpointSignal::EndOfSpeech || hit_cap {
+                        let expect_voice =
+                            !is_translate || translator.output == TranslateOutput::Voice;
+                        stop_mic_for_reply(
+                            &mut rt,
+                            &mut translator,
+                            &mut view,
+                            face,
+                            &power,
+                            &cfg.audio.audio_ctl,
+                            expect_voice,
+                            prefs.haptics_enabled,
+                            &mut wifi_power_save,
+                            &mut transient_banner,
+                        )
+                        .await;
+                        last_activity = Instant::now();
+                        dirty = true;
+                    } else if out.signal == EndpointSignal::NoSpeechTimeout {
+                        cancel_no_speech_turn(
+                            &mut rt,
+                            &mut translator,
+                            &mut view,
+                            face,
+                            &power,
+                            prefs.haptics_enabled,
+                            &mut wifi_power_save,
+                            &mut transient_banner,
+                        )
+                        .await;
+                        last_activity = Instant::now();
+                        dirty = true;
                     }
                 }
             }
@@ -1016,6 +1333,14 @@ async fn main() -> Result<()> {
                 let is_translate = rt.active_turn == Some(ActiveTurnKind::Translate);
                 match ai_ev {
                     AiEvent::AudioOut24k(pcm) => {
+                        // Defensive half-duplex safeguard: never open speaker while mic is active.
+                        if let Some(mic) = rt.ptt_mic.take() {
+                            rt.ptt_mic_rx = None;
+                            rt.ptt_audio_tx = None;
+                            rt.endpointer = None;
+                            rt.top_pressed_at = None;
+                            mic.stop().await;
+                        }
                         rt.turn_got_audio = true;
                         if is_translate {
                             translator.phase = TranslatePhase::Speaking;
@@ -1049,7 +1374,8 @@ async fn main() -> Result<()> {
                         rt.ai_events_rx = None;
                         rt.ai_task = None;
                         rt.active_turn = None;
-                        rt.silence_gate = None;
+                        rt.endpointer = None;
+                        rt.top_pressed_at = None;
                         rt.turn_got_audio = false;
 
                         if got_audio && rt.speaker.is_some() {
@@ -1086,7 +1412,8 @@ async fn main() -> Result<()> {
                         rt.ai_events_rx = None;
                         rt.ai_task = None;
                         rt.active_turn = None;
-                        rt.silence_gate = None;
+                        rt.endpointer = None;
+                        rt.top_pressed_at = None;
                         rt.turn_got_audio = false;
                         rt.ai_turn_done = false;
                         sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
@@ -1133,89 +1460,12 @@ async fn main() -> Result<()> {
                 dirty = true;
             }
 
-            _ = power_interval.tick() => {
-                let prev_dock = power.docked;
-                let prev_wifi = power.wifi_up;
-                let prev_ble = power.ble_up;
-                let prev_bat = (power.battery_pct, power.battery_known, power.charging_full);
-                power = read_power_state();
-                let ai_busy = rt.is_busy();
-                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked && !ai_busy);
+            Some(()) = power_uevent_rx.recv() => {
+                power_event_now = true;
+            }
 
-                let raw_level = battery_level(&power);
-                let prev_level = batt_level;
-                if raw_level < batt_level || raw_level == last_raw_level {
-                    batt_level = raw_level;
-                }
-                last_raw_level = raw_level;
-                if batt_level != prev_level {
-                    eprintln!(
-                        "[power] battery {prev_level:?} -> {batt_level:?} ({}%, {} mV, docked={})",
-                        power.battery_pct, power.voltage_mv, power.docked
-                    );
-                    dirty = true;
-                    if batt_level > prev_level && batt_level != BatteryLevel::Critical {
-                        vibrate_ms(40);
-                    }
-                }
-
-                if batt_level == BatteryLevel::Critical && shutdown_at.is_none() {
-                    rt.abort_all().await;
-                    error_until = None;
-                    bottom_sleep_deadline = None;
-                    vibrate_ms(120);
-                    let _ = fb.set_power(true);
-                    fb.set_brightness(cfg.display.wrist_brightness);
-                    menu.close();
-                    translator.phase = TranslatePhase::Idle;
-                    view = ScreenView::Shutdown;
-                    shutdown_at = Some(Instant::now() + Duration::from_secs(3));
-                    last_activity = Instant::now();
-                    dirty = true;
-                    eprintln!("[power] critical battery: shutting down in 3s (dock to cancel)");
-                } else if batt_level != BatteryLevel::Critical && shutdown_at.is_some() {
-                    shutdown_at = None;
-                    view = ScreenView::Clock(face);
-                    dirty = true;
-                    eprintln!("[power] shutdown cancelled ({batt_level:?})");
-                }
-
-                if power.docked != prev_dock {
-                    dock_bright = false;
-                    bottom_sleep_deadline = None;
-                    let _ = fb.set_power(true);
-                    fb.set_brightness(if power.docked {
-                        cfg.display.dock_brightness
-                    } else {
-                        cfg.display.wrist_brightness
-                    });
-                    last_activity = Instant::now();
-                    dirty = true;
-                } else if ((power.wifi_up != prev_wifi || power.ble_up != prev_ble)
-                    && matches!(view, ScreenView::Quick { .. } | ScreenView::Clock(_)))
-                    || ((power.battery_pct, power.battery_known, power.charging_full) != prev_bat
-                        && (!matches!(view, ScreenView::Clock(_))
-                            || power.docked
-                            || batt_level >= BatteryLevel::Low
-                            || prev_bat.0 <= 10))
-                {
-                    dirty = true;
-                }
-
-                // Auto-sleep in wrist mode when idle
-                if !power.docked
-                    && fb.is_on()
-                    && !rt.is_busy()
-                    && bottom_sleep_deadline.is_none()
-                    && shutdown_at.is_none()
-                    && !(matches!(view, ScreenView::Settings(_)) && menu.connecting())
-                    && last_activity.elapsed() >= Duration::from_secs(cfg.display.wrist_sleep_secs)
-                {
-                    menu.close();
-                    translator.phase = TranslatePhase::Idle;
-                    view = ScreenView::Clock(face);
-                    let _ = fb.set_power(false);
-                }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next_power_tick)) => {
+                power_event_now = true;
             }
 
             _ = async {
@@ -1284,6 +1534,9 @@ async fn main() -> Result<()> {
                 if matches!(view, ScreenView::Translate) {
                     translator.tick = anim_tick;
                 }
+                if matches!(view, ScreenView::KeyCard) {
+                    key_card.tick = anim_tick;
+                }
                 let rot = if power.docked { cfg.display.dock_rotation } else { 0 };
                 let effective_banner = transient_banner
                     .as_ref()
@@ -1300,11 +1553,232 @@ async fn main() -> Result<()> {
                     timer,
                     translator: &translator,
                     active_pair,
+                    key_card: &key_card,
                 };
                 let pix = renderer.render(&view, &ctx);
                 fb.present(pix, rot);
             }
         }
+
+        if power_event_now {
+            power_event_now = false;
+            let mut recheck = true;
+            while recheck {
+                recheck = false;
+                let prev_dock = power.docked;
+                let prev_wifi = power.wifi_up;
+                let prev_ble = power.ble_up;
+                let prev_bat = (power.battery_pct, power.battery_known, power.charging_full);
+                power = read_power_state();
+                power.idle_label = idle.tier().label();
+                power.ram_sleeps = idle.suspend_count();
+                let ai_busy = rt.is_busy();
+                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked && !ai_busy);
+
+                // Replace persistent ntpd daemon with a one-shot sync on dock when Wi-Fi is up (max once / 12h)
+                if power.docked
+                    && power.wifi_up
+                    && last_dock_ntp_sync
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(12 * 3600))
+                {
+                    last_dock_ntp_sync = Some(Instant::now());
+                    tokio::spawn(async {
+                        let _ = tokio::process::Command::new("ntpd")
+                            .args(["-n", "-q", "-p", "pool.ntp.org"])
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .await;
+                    });
+                }
+
+                let raw_level = battery_level(&power);
+                let prev_level = batt_level;
+                if raw_level < batt_level || raw_level == last_raw_level {
+                    batt_level = raw_level;
+                }
+                last_raw_level = raw_level;
+                if batt_level != prev_level {
+                    eprintln!(
+                        "[power] battery {prev_level:?} -> {batt_level:?} ({}%, {} mV, docked={})",
+                        power.battery_pct, power.voltage_mv, power.docked
+                    );
+                    dirty = true;
+                    if batt_level > prev_level && batt_level != BatteryLevel::Critical {
+                        vibrate_ms(40);
+                    }
+                }
+
+                if batt_level == BatteryLevel::Critical && shutdown_at.is_none() {
+                    rt.abort_all().await;
+                    error_until = None;
+                    bottom_sleep_deadline = None;
+                    vibrate_ms(120);
+                    let _ = fb.set_power(true);
+                    fb.set_brightness(cfg.display.wrist_brightness);
+                    menu.close();
+                    translator.phase = TranslatePhase::Idle;
+                    view = ScreenView::Shutdown;
+                    shutdown_at = Some(Instant::now() + Duration::from_secs(3));
+                    last_activity = Instant::now();
+                    dirty = true;
+                    eprintln!("[power] critical battery: shutting down in 3s (dock to cancel)");
+                } else if batt_level != BatteryLevel::Critical && shutdown_at.is_some() {
+                    shutdown_at = None;
+                    view = ScreenView::Clock(face);
+                    dirty = true;
+                    eprintln!("[power] shutdown cancelled ({batt_level:?})");
+                }
+
+                if power.docked != prev_dock {
+                    dock_bright = false;
+                    bottom_sleep_deadline = None;
+                    let _ = fb.set_power(true);
+                    fb.set_brightness(if power.docked {
+                        cfg.display.dock_brightness
+                    } else {
+                        cfg.display.wrist_brightness
+                    });
+                    last_activity = Instant::now();
+                    dirty = true;
+                } else if ((power.wifi_up != prev_wifi || power.ble_up != prev_ble)
+                    && matches!(view, ScreenView::Quick { .. } | ScreenView::Clock(_)))
+                    || ((power.battery_pct, power.battery_known, power.charging_full) != prev_bat
+                        && (!matches!(view, ScreenView::Clock(_))
+                            || power.docked
+                            || batt_level >= BatteryLevel::Low
+                            || prev_bat.0 <= 10))
+                {
+                    dirty = true;
+                }
+
+                // Auto-sleep in wrist mode when idle
+                let sleep_secs = if matches!(view, ScreenView::KeyCard) {
+                    cfg.display.wrist_sleep_secs.max(60)
+                } else {
+                    cfg.display.wrist_sleep_secs
+                };
+                if !power.docked
+                    && fb.is_on()
+                    && !rt.is_busy()
+                    && bottom_sleep_deadline.is_none()
+                    && shutdown_at.is_none()
+                    && !(matches!(view, ScreenView::Settings(_)) && menu.connecting())
+                    && last_activity.elapsed() >= Duration::from_secs(sleep_secs)
+                {
+                    menu.close();
+                    translator.phase = TranslatePhase::Idle;
+                    view = ScreenView::Clock(face);
+                    let _ = fb.set_power(false);
+                }
+
+                // Tiered Auto-Idle state machine (radios sleep + opt-in RAM suspend)
+                let now_idle = Instant::now();
+                let mem_sleep_on = cfg.idle.suspend_enabled || suspend_ram_enabled();
+                let ssh_active = if !power.docked && !fb.is_on() {
+                    has_active_ssh_session()
+                } else {
+                    false
+                };
+                let next_timer_in = timer.map(|dl| dl.saturating_duration_since(now_idle));
+                let action = idle.evaluate(IdleInputs {
+                    now: now_idle,
+                    docked: power.docked,
+                    screen_on: fb.is_on(),
+                    turn_busy: rt.is_busy(),
+                    ssh_active,
+                    menu_connecting: matches!(view, ScreenView::Settings(_)) && menu.connecting(),
+                    nfc_active: nfc_session.is_some(),
+                    level_active: level_task.is_some(),
+                    auto_idle_enabled: prefs.auto_idle_enabled,
+                    suspend_ram_enabled: mem_sleep_on,
+                    radio_sleep_secs: cfg.idle.radio_sleep_secs,
+                    suspend_secs: cfg.idle.suspend_secs,
+                    next_timer_in,
+                });
+                power.idle_label = idle.tier().label();
+                power.ram_sleeps = idle.suspend_count();
+
+                match action {
+                    IdleAction::None => {}
+                    IdleAction::EnterDeepIdle => {
+                        eprintln!("[idle] entering DeepIdle (suspending Wi-Fi & BLE)");
+                        tokio::task::spawn_blocking(suspend_radios_for_idle);
+                    }
+                    IdleAction::WakeRadios => {
+                        eprintln!("[idle] waking radios");
+                        tokio::task::spawn_blocking(resume_radios_from_idle);
+                    }
+                    IdleAction::EnterMemSuspend { wake_after_secs } => {
+                        let full_pd_off = cfg.idle.suspend_full_pd_off;
+                        eprintln!(
+                            "[idle] entering MemSuspend (wakealarm={wake_after_secs}s, full_pd_off={full_pd_off})"
+                        );
+                        let res = tokio::task::spawn_blocking(move || {
+                            enter_mem_suspend(wake_after_secs, full_pd_off)
+                        })
+                        .await;
+                        let slept = match res {
+                            Ok(Ok(d)) => d,
+                            Ok(Err(e)) => {
+                                eprintln!("[idle] MemSuspend failed: {e}");
+                                Duration::ZERO
+                            }
+                            Err(e) => {
+                                eprintln!("[idle] MemSuspend task failed: {e}");
+                                Duration::ZERO
+                            }
+                        };
+                        eprintln!("[idle] resumed from MemSuspend after {}s", slept.as_secs());
+                        idle.note_mem_resume(Instant::now(), slept);
+                        recheck = true;
+                        continue;
+                    }
+                }
+
+                let sched_now = Instant::now();
+                let poll_at = sched_now + idle.poll_interval(sched_now);
+                next_power_tick = idle
+                    .next_transition_deadline(
+                        prefs.auto_idle_enabled,
+                        mem_sleep_on,
+                        cfg.idle.radio_sleep_secs,
+                        cfg.idle.suspend_secs,
+                    )
+                    .map_or(poll_at, |dl| poll_at.min(dl.max(sched_now + Duration::from_secs(1))));
+            }
+        }
+    }
+}
+
+fn wake_radios_if_needed(idle: &mut IdlePolicy, now: Instant, next_power_tick: &mut Instant) {
+    if idle.request_radios_wake(now) {
+        eprintln!("[idle] lazy wake: resuming radios");
+        tokio::task::spawn_blocking(resume_radios_from_idle);
+        *next_power_tick = now + Duration::from_secs(1);
+    }
+}
+
+fn can_cold_wake_radios(idle: &mut IdlePolicy, next_power_tick: &mut Instant) -> bool {
+    let now = Instant::now();
+    let user_has_radio = wifi::is_enabled() || ble_is_enabled();
+    let was_idled = idle.radios_asleep() || idle.is_radios_waking(now);
+    wake_radios_if_needed(idle, now, next_power_tick);
+    user_has_radio && was_idled
+}
+
+/// Wait up to `max_wait` for either Wi-Fi or BLE L2CAP relay to come up after a cold radio wake.
+async fn wait_for_network_ready(max_wait: Duration) -> Option<PowerState> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        let p = read_power_state();
+        if p.wifi_up || (p.ble_up && p.ble_l2cap_open) {
+            return Some(p);
+        }
+        if Instant::now() >= deadline {
+            return if p.net_up() { Some(p) } else { None };
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -1338,6 +1812,39 @@ fn return_view(origin: AppOrigin, face: ClockFace, drawer: &DrawerState) -> Scre
     }
 }
 
+fn restart_nfc(
+    session: &mut Option<NfcSession>,
+    st: &mut KeyCardUiState,
+    tx: &mpsc::UnboundedSender<NfcEvent>,
+) {
+    if let Some(s) = session.take() {
+        s.stop();
+    }
+    st.ready = false;
+    st.field_on = false;
+    st.shared_until = None;
+    st.error = None;
+    *session = Some(NfcSession::start(
+        st.deck.uid_hex.clone(),
+        &st.deck.current().url,
+        tx.clone(),
+    ));
+}
+
+fn step_nfc_card(
+    st: &mut KeyCardUiState,
+    session: &Option<NfcSession>,
+    delta: i32,
+    haptics_enabled: bool,
+) {
+    st.deck.step(delta);
+    save_card_deck(&st.deck);
+    if let Some(s) = session {
+        s.set_url(&st.deck.current().url);
+    }
+    vibrate_ui_ms(15, haptics_enabled);
+}
+
 fn finalize_turn_ui(
     is_translate: bool,
     got_audio: bool,
@@ -1355,7 +1862,7 @@ fn finalize_turn_ui(
     } else if !got_audio {
         *view = ScreenView::Clock(face);
         *transient_banner = Some((
-            "HOLD TO TALK".to_string(),
+            "NO SPEECH".to_string(),
             Instant::now() + Duration::from_secs(3),
         ));
     } else {
@@ -1379,21 +1886,81 @@ fn select_playback_mode(power: &PowerState, use_ble_relay: bool) -> PlaybackMode
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn cancel_no_speech_turn(
+    rt: &mut TurnRuntime,
+    translator: &mut TranslatorState,
+    view: &mut ScreenView,
+    face: ClockFace,
+    power: &PowerState,
+    haptics_enabled: bool,
+    wifi_power_save: &mut Option<bool>,
+    transient_banner: &mut Option<(String, Instant)>,
+) {
+    let was_translate = rt.active_turn == Some(ActiveTurnKind::Translate);
+    rt.abort_all().await;
+    sync_wifi_power_save(wifi_power_save, power.wifi_up, !power.docked);
+    vibrate_ui_ms(12, haptics_enabled);
+    if was_translate {
+        translator.phase = TranslatePhase::Idle;
+    } else {
+        *view = ScreenView::Clock(face);
+        *transient_banner = Some((
+            "NO SPEECH".to_string(),
+            Instant::now() + Duration::from_secs(2),
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stop_mic_for_reply(
     rt: &mut TurnRuntime,
     translator: &mut TranslatorState,
     view: &mut ScreenView,
+    face: ClockFace,
+    power: &PowerState,
     audio_ctl_path: &str,
     expect_voice: bool,
     haptics_enabled: bool,
+    wifi_power_save: &mut Option<bool>,
+    transient_banner: &mut Option<(String, Instant)>,
 ) {
+    if rt.ptt_mic.is_none() {
+        return;
+    }
+    rt.top_pressed_at = None;
+    if let Some(mut ep) = rt.endpointer.take() {
+        for pcm in ep.flush_pending() {
+            if rt.ptt_audio_bytes + pcm.len() <= MAX_TURN_MIC_BYTES {
+                rt.ptt_audio_bytes += pcm.len();
+                if let Some(tx) = rt.ptt_audio_tx.as_ref() {
+                    let _ = tx.send(pcm);
+                }
+            }
+        }
+    }
+    if rt.ptt_audio_bytes == 0 {
+        cancel_no_speech_turn(
+            rt,
+            translator,
+            view,
+            face,
+            power,
+            haptics_enabled,
+            wifi_power_save,
+            transient_banner,
+        )
+        .await;
+        return;
+    }
     if let Some(mic) = rt.ptt_mic.take() {
         vibrate_ui_ms(15, haptics_enabled);
         rt.ptt_mic_rx = None;
         rt.ptt_audio_tx = None; // drops sender -> triggers activityEnd or REST upload
         mic.stop().await;
         if expect_voice && rt.speaker.is_none() {
-            let (spk, done_rx) = SpeakerPlayer::start_async(audio_ctl_path.to_string(), rt.playback_mode);
+            let (spk, done_rx) =
+                SpeakerPlayer::start_async(audio_ctl_path.to_string(), rt.playback_mode);
             rt.speaker = Some(spk);
             rt.speaker_done_rx = Some(done_rx);
         }
@@ -1414,7 +1981,9 @@ async fn start_assistant_turn(
     cfg: &Config,
     power: &PowerState,
     batt_level: BatteryLevel,
+    hands_free: bool,
     haptics_enabled: bool,
+    radios_idled: bool,
     rt: &mut TurnRuntime,
     last_reply: &mut String,
     view: &mut ScreenView,
@@ -1432,7 +2001,8 @@ async fn start_assistant_turn(
     }
     rt.abort_all().await;
 
-    if !power.net_up() {
+    let wait_for_net = !power.net_up() && radios_idled;
+    if !power.net_up() && !wait_for_net {
         vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         *last_reply = "OFFLINE (NO WI-FI/BT)".to_string();
@@ -1461,9 +2031,15 @@ async fn start_assistant_turn(
     fb.set_brightness(cfg.display.wrist_brightness);
     sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
-    let use_ble_relay =
+    let initial_ble_relay =
         !power.wifi_up && power.ble_up && power.ble_l2cap_open && ai::ble_relay::relay_available();
-    rt.playback_mode = select_playback_mode(power, use_ble_relay);
+    rt.playback_mode = if wait_for_net {
+        PlaybackMode::Streaming {
+            prebuffer_bytes: 16_800,
+        }
+    } else {
+        select_playback_mode(power, initial_ble_relay)
+    };
 
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
@@ -1472,6 +2048,20 @@ async fn start_assistant_turn(
             let ai_cfg = cfg.ai.clone();
 
             rt.ai_task = Some(tokio::spawn(async move {
+                let use_ble_relay = if wait_for_net {
+                    let Some(ready) = wait_for_network_ready(Duration::from_secs(8)).await else {
+                        let _ = ai_tx
+                            .send(AiEvent::Error("OFFLINE (NO WI-FI/BT)".to_string()))
+                            .await;
+                        return;
+                    };
+                    !ready.wifi_up
+                        && ready.ble_up
+                        && ready.ble_l2cap_open
+                        && ai::ble_relay::relay_available()
+                } else {
+                    initial_ble_relay
+                };
                 let res = match ai_cfg.provider.as_str() {
                     "groq" => ai::groq::run_ptt_turn(&ai_cfg, audio_rx, ai_tx.clone()).await,
                     _ if use_ble_relay => {
@@ -1495,8 +2085,25 @@ async fn start_assistant_turn(
             rt.ptt_audio_tx = Some(audio_tx);
             rt.ai_events_rx = Some(ai_rx);
             rt.active_turn = Some(ActiveTurnKind::Assistant);
-            rt.silence_gate = None;
-            *view = ScreenView::Ai { phase: AiPhase::Listening, rms: 0.0, tick: 0 };
+            rt.endpointer = Some(SpeechEndpointer::new(
+                VadConfig {
+                    min_rms_threshold: cfg.audio.vad_rms_threshold,
+                    min_speech_ms: cfg.audio.vad_min_speech_ms,
+                    end_silence_ms: cfg.audio.vad_end_silence_ms,
+                    no_speech_timeout_ms: cfg.audio.vad_no_speech_timeout_ms,
+                },
+                hands_free,
+            ));
+            rt.top_pressed_at = if hands_free {
+                None
+            } else {
+                Some(Instant::now())
+            };
+            *view = ScreenView::Ai {
+                phase: AiPhase::Listening { hands_free },
+                rms: 0.0,
+                tick: 0,
+            };
         }
         Err(e) => {
             sync_wifi_power_save(wifi_power_save, power.wifi_up, !power.docked);
@@ -1514,6 +2121,7 @@ async fn start_translate_turn(
     batt_level: BatteryLevel,
     tap_mode: bool,
     haptics_enabled: bool,
+    radios_idled: bool,
     translator: &mut TranslatorState,
     rt: &mut TurnRuntime,
     fb: &mut Framebuffer,
@@ -1526,7 +2134,8 @@ async fn start_translate_turn(
     }
     rt.abort_all().await;
 
-    if !power.net_up() {
+    let wait_for_net = !power.net_up() && radios_idled;
+    if !power.net_up() && !wait_for_net {
         vibrate_ui_ms(60, haptics_enabled);
         fb.set_brightness(cfg.display.wrist_brightness);
         translator.error = "OFFLINE (NO WI-FI/BT)".to_string();
@@ -1557,9 +2166,15 @@ async fn start_translate_turn(
     fb.set_brightness(cfg.display.wrist_brightness);
     sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
 
-    let use_ble_relay =
+    let initial_ble_relay =
         !power.wifi_up && power.ble_up && power.ble_l2cap_open && ai::ble_relay::relay_available();
-    rt.playback_mode = select_playback_mode(power, use_ble_relay);
+    rt.playback_mode = if wait_for_net {
+        PlaybackMode::Streaming {
+            prebuffer_bytes: 16_800,
+        }
+    } else {
+        select_playback_mode(power, initial_ble_relay)
+    };
 
     match MicCapture::start(&cfg.audio.audio_ctl).await {
         Ok((mic, mic_rx)) => {
@@ -1571,6 +2186,20 @@ async fn start_translate_turn(
             let trans_cfg = cfg.translator.clone();
 
             rt.ai_task = Some(tokio::spawn(async move {
+                let use_ble_relay = if wait_for_net {
+                    let Some(ready) = wait_for_network_ready(Duration::from_secs(8)).await else {
+                        let _ = ai_tx
+                            .send(AiEvent::Error("OFFLINE (NO WI-FI/BT)".to_string()))
+                            .await;
+                        return;
+                    };
+                    !ready.wifi_up
+                        && ready.ble_up
+                        && ready.ble_l2cap_open
+                        && ai::ble_relay::relay_available()
+                } else {
+                    initial_ble_relay
+                };
                 let res = match output {
                     TranslateOutput::Voice => {
                         let opts = TurnOptions {
@@ -1630,7 +2259,16 @@ async fn start_translate_turn(
             rt.ptt_audio_tx = Some(audio_tx);
             rt.ai_events_rx = Some(ai_rx);
             rt.active_turn = Some(ActiveTurnKind::Translate);
-            rt.silence_gate = Some(SilenceGate::new(cfg.translator.silence_rms_threshold));
+            rt.endpointer = Some(SpeechEndpointer::new(
+                VadConfig {
+                    min_rms_threshold: cfg.translator.silence_rms_threshold,
+                    min_speech_ms: cfg.audio.vad_min_speech_ms,
+                    end_silence_ms: cfg.audio.vad_end_silence_ms,
+                    no_speech_timeout_ms: cfg.audio.vad_no_speech_timeout_ms,
+                },
+                tap_mode,
+            ));
+            rt.top_pressed_at = if tap_mode { None } else { Some(Instant::now()) };
             translator.phase = TranslatePhase::Listening { tap_mode };
         }
         Err(e) => {

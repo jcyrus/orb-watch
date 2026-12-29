@@ -11,6 +11,29 @@ pub struct Config {
     pub audio: AudioConfig,
     pub ai: AiConfig,
     pub translator: TranslatorConfig,
+    pub idle: IdleConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct IdleConfig {
+    pub enabled: bool,
+    pub radio_sleep_secs: u64,
+    pub suspend_enabled: bool,
+    pub suspend_secs: u64,
+    pub suspend_full_pd_off: bool,
+}
+
+impl Default for IdleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            radio_sleep_secs: 90,
+            suspend_enabled: false,
+            suspend_secs: 180,
+            suspend_full_pd_off: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -24,6 +47,8 @@ pub struct DisplayConfig {
     pub default_face: String,
     pub font_path: String,
     pub fallback_font_path: String,
+    /// Medium-weight font for watchface numerals and labels (empty = use `font_path`).
+    pub medium_font_path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -31,6 +56,10 @@ pub struct DisplayConfig {
 pub struct AudioConfig {
     pub speaker_volume: f32,
     pub audio_ctl: String,
+    pub vad_rms_threshold: f32,
+    pub vad_min_speech_ms: u32,
+    pub vad_end_silence_ms: u32,
+    pub vad_no_speech_timeout_ms: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +122,7 @@ impl Default for Config {
             audio: AudioConfig::default(),
             ai: AiConfig::default(),
             translator: TranslatorConfig::default(),
+            idle: IdleConfig::default(),
         }
     }
 }
@@ -107,6 +137,7 @@ impl Default for DisplayConfig {
             default_face: "digital".to_string(),
             font_path: "/etc/orb-watch/font.ttf".to_string(),
             fallback_font_path: "/etc/orb-watch/font-fallback.ttf".to_string(),
+            medium_font_path: "/usr/share/fonts/inter/Inter-Medium.otf".to_string(),
         }
     }
 }
@@ -116,6 +147,10 @@ impl Default for AudioConfig {
         Self {
             speaker_volume: 0.85,
             audio_ctl: "/usr/local/bin/audio-ctl.sh".to_string(),
+            vad_rms_threshold: 0.008,
+            vad_min_speech_ms: 200,
+            vad_end_silence_ms: 950,
+            vad_no_speech_timeout_ms: 7000,
         }
     }
 }
@@ -210,5 +245,61 @@ speak_output = false
         assert!(!cfg.translator.speak_output);
         assert_eq!(cfg.translator.pairs.len(), 2);
         assert_eq!(cfg.translator.pairs[0].subtitle(), "English / Vietnamese");
+    }
+
+    #[test]
+    fn audio_vad_fields_default_on_legacy_and_parse_overrides() {
+        let legacy = r#"
+[audio]
+speaker_volume = 0.75
+"#;
+        let cfg = Config::from_toml_str(legacy).expect("parse legacy audio");
+        assert_eq!(cfg.audio.speaker_volume, 0.75);
+        assert_eq!(cfg.audio.vad_rms_threshold, 0.008);
+        assert_eq!(cfg.audio.vad_min_speech_ms, 200);
+        assert_eq!(cfg.audio.vad_end_silence_ms, 950);
+        assert_eq!(cfg.audio.vad_no_speech_timeout_ms, 7000);
+
+        let custom = r#"
+[audio]
+vad_rms_threshold = 0.012
+vad_min_speech_ms = 240
+vad_end_silence_ms = 800
+vad_no_speech_timeout_ms = 5000
+"#;
+        let cfg2 = Config::from_toml_str(custom).expect("parse custom vad");
+        assert_eq!(cfg2.audio.vad_rms_threshold, 0.012);
+        assert_eq!(cfg2.audio.vad_min_speech_ms, 240);
+        assert_eq!(cfg2.audio.vad_end_silence_ms, 800);
+        assert_eq!(cfg2.audio.vad_no_speech_timeout_ms, 5000);
+    }
+
+    #[test]
+    fn idle_config_defaults_on_legacy_and_parses_overrides() {
+        let legacy = r#"
+[display]
+wrist_sleep_secs = 10
+"#;
+        let cfg = Config::from_toml_str(legacy).expect("parse legacy idle");
+        assert!(cfg.idle.enabled);
+        assert_eq!(cfg.idle.radio_sleep_secs, 90);
+        assert!(!cfg.idle.suspend_enabled);
+        assert_eq!(cfg.idle.suspend_secs, 180);
+        assert!(!cfg.idle.suspend_full_pd_off);
+
+        let custom = r#"
+[idle]
+enabled = false
+radio_sleep_secs = 45
+suspend_enabled = true
+suspend_secs = 120
+suspend_full_pd_off = true
+"#;
+        let cfg2 = Config::from_toml_str(custom).expect("parse custom idle");
+        assert!(!cfg2.idle.enabled);
+        assert_eq!(cfg2.idle.radio_sleep_secs, 45);
+        assert!(cfg2.idle.suspend_enabled);
+        assert_eq!(cfg2.idle.suspend_secs, 120);
+        assert!(cfg2.idle.suspend_full_pd_off);
     }
 }

@@ -1,12 +1,14 @@
 pub mod ai_orb;
 pub mod clock;
 pub mod drawer;
+pub mod nfc;
 pub mod settings;
 pub mod shade;
 pub mod translate;
 
 use crate::config::LanguagePair;
 use crate::hw::fb::{HEIGHT, WIDTH};
+use crate::hw::nfc::KeyCardUiState;
 use crate::hw::power::PowerState;
 use crate::settings::SettingsView;
 use crate::translate::TranslatorState;
@@ -31,7 +33,7 @@ impl ClockFace {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiPhase {
-    Listening,
+    Listening { hands_free: bool },
     Thinking,
     Speaking,
     Error,
@@ -53,6 +55,7 @@ pub enum ScreenView {
         focus: Option<usize>,
     },
     Level(Option<(i32, i32)>),
+    KeyCard,
     Ai { phase: AiPhase, rms: f32, tick: u32 },
     Transcript { scroll: i32 },
     /// Critical battery countdown before graceful poweroff.
@@ -137,17 +140,27 @@ pub struct RenderContext<'a> {
     pub timer: Option<Instant>,
     pub translator: &'a TranslatorState,
     pub active_pair: &'a LanguagePair,
+    pub key_card: &'a KeyCardUiState,
 }
 
 pub struct Renderer {
     fonts: FontSet,
+    /// Optional medium-weight face for watchface numerals/labels; falls back to `fonts`.
+    medium: Option<FontSet>,
     pixmap: Pixmap,
 }
 
 impl Renderer {
-    pub fn new(font_path: &str, fallback_font_path: &str) -> Self {
+    pub fn new(font_path: &str, fallback_font_path: &str, medium_font_path: &str) -> Self {
+        let medium = if medium_font_path.is_empty() {
+            None
+        } else {
+            let set = FontSet::load(medium_font_path, fallback_font_path);
+            set.primary.is_some().then_some(set)
+        };
         Self {
             fonts: FontSet::load(font_path, fallback_font_path),
+            medium,
             pixmap: Pixmap::new(WIDTH as u32, HEIGHT as u32).expect("360x360 pixmap"),
         }
     }
@@ -164,6 +177,7 @@ impl Renderer {
                 clock::draw(
                     &mut self.pixmap,
                     &self.fonts,
+                    self.medium.as_ref().unwrap_or(&self.fonts),
                     *face,
                     ctx.power,
                     ctx.power_saver,
@@ -186,6 +200,9 @@ impl Renderer {
                     ctx.translator,
                     ctx.active_pair,
                 );
+            }
+            ScreenView::KeyCard => {
+                nfc::draw(&mut self.pixmap, &self.fonts, ctx.key_card);
             }
             ScreenView::Timer(lines) => {
                 let accent = (246, 193, 111);
@@ -226,6 +243,7 @@ impl Renderer {
                     clock::draw(
                         &mut self.pixmap,
                         &self.fonts,
+                        self.medium.as_ref().unwrap_or(&self.fonts),
                         *face,
                         ctx.power,
                         ctx.power_saver,
@@ -473,6 +491,22 @@ pub fn draw_text_aligned(
     rgb: (u8, u8, u8),
     align: TextAlign,
 ) {
+    draw_text_tracked(pixmap, fonts, text, anchor_x, cy, px, rgb, align, 0.0);
+}
+
+/// Like [`draw_text_aligned`] with extra letter spacing (`tracking` px) between glyphs.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_tracked(
+    pixmap: &mut Pixmap,
+    fonts: &FontSet,
+    text: &str,
+    anchor_x: f32,
+    cy: f32,
+    px: f32,
+    rgb: (u8, u8, u8),
+    align: TextAlign,
+    tracking: f32,
+) {
     if !fonts.has_any() {
         let char_w = 6.0 * (px / 10.0).max(2.0);
         let total_w = (text.chars().count() as f32) * char_w;
@@ -497,6 +531,10 @@ pub fn draw_text_aligned(
         max_h = max_h.max(metrics.height);
         glyphs.push((metrics, bitmap));
     }
+    let glyph_count = glyphs.len();
+    if glyph_count > 1 {
+        total_w += tracking * (glyph_count - 1) as f32;
+    }
 
     let mut cursor_x = match align {
         TextAlign::Left => anchor_x,
@@ -508,7 +546,7 @@ pub fn draw_text_aligned(
     let h = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
-    for (m, bmp) in glyphs {
+    for (i, (m, bmp)) in glyphs.into_iter().enumerate() {
         let gx = cursor_x.round() as i32 + m.xmin;
         let gy = baseline_y.round() as i32 - m.height as i32 - m.ymin;
         for row in 0..m.height {
@@ -531,6 +569,9 @@ pub fn draw_text_aligned(
             }
         }
         cursor_x += m.advance_width;
+        if i + 1 < glyph_count {
+            cursor_x += tracking;
+        }
     }
 }
 

@@ -698,11 +698,18 @@ impl NetEngine {
         }
     }
 
-    pub fn next_poll_delay(&mut self) -> Duration {
+    pub fn has_pending_work(&self) -> bool {
+        !self.tcp_streams.is_empty()
+            || !self.dns_pending.is_empty()
+            || !self.udp_flows_by_id.is_empty()
+    }
+
+    pub fn next_poll_delay(&mut self) -> Option<Duration> {
         let now = self.smol_now();
         match self.iface.poll_delay(now, &self.sockets) {
-            Some(d) => Duration::from_millis(d.total_millis().max(1).min(50)),
-            None => Duration::from_millis(20),
+            Some(d) => Some(Duration::from_millis(d.total_millis().max(1).min(50))),
+            None if self.has_pending_work() => Some(Duration::from_secs(5)),
+            None => None,
         }
     }
 }
@@ -1016,10 +1023,11 @@ pub async fn run_net_loop(
     let mut tun_tx = Vec::new();
 
     loop {
-        let mut delay = engine.next_poll_delay();
-        if !pending_ble_out.is_empty() {
-            delay = delay.min(Duration::from_millis(5));
-        }
+        let delay: Option<Duration> = if !pending_ble_out.is_empty() {
+            Some(Duration::from_millis(5))
+        } else {
+            engine.next_poll_delay()
+        };
         tokio::select! {
             res = tun.read_packet(&mut pkt_buf) => {
                 let n = res?;
@@ -1038,7 +1046,12 @@ pub async fn run_net_loop(
             Ok(()) = route_mode_rx.changed() => {
                 route_mgr.sync(*route_mode_rx.borrow());
             }
-            _ = tokio::time::sleep(delay) => {}
+            _ = async {
+                match delay {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending().await,
+                }
+            } => {}
         }
 
         let can_emit_tx_data = pending_ble_out.len() < 16;
@@ -1251,5 +1264,30 @@ nameserver ::1
             .flat_map(|f| f.payload)
             .collect();
         assert_eq!(delivered, expected);
+    }
+
+    #[test]
+    fn next_poll_delay_is_none_when_idle_and_some_with_pending_work() {
+        let mut engine = NetEngine::new();
+        assert_eq!(engine.next_poll_delay(), None);
+
+        // Insert a DNS query (no TCP socket timer needed, only stale-entry pruning)
+        let dns_q = [0x12, 0x34, 0x01, 0x00, 0x00, 0x01];
+        let pkt = build_ipv4_udp_reply(
+            Ipv4Addr::new(10, 42, 0, 2),
+            51234,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            &dns_q,
+        );
+        let mut out = Vec::new();
+        engine.on_tun_packet(pkt, &mut out);
+        assert!(engine.has_pending_work());
+        assert_eq!(engine.next_poll_delay(), Some(Duration::from_secs(5)));
+
+        // Resetting clears work back to 0 Hz idle
+        engine.reset_all_streams();
+        assert!(!engine.has_pending_work());
+        assert_eq!(engine.next_poll_delay(), None);
     }
 }

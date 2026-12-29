@@ -14,29 +14,25 @@ pub fn is_enabled() -> bool {
     !Path::new(WIFI_DISABLED_FLAG).exists()
 }
 
-pub fn set_enabled(enable: bool) -> Result<()> {
-    if !enable {
-        fs::create_dir_all("/etc/orb-watch")?;
-        fs::write(WIFI_DISABLED_FLAG, b"1\n")?;
-        if let Ok(c) = Control::open() {
-            let _ = c.cmd("DISABLE_NETWORK all");
-        }
-        let _ = Command::new("ip")
-            .args(["link", "set", "wlan0", "down"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = Command::new("killall")
-            .args(["wpa_supplicant", "udhcpc"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let _ = fs::remove_file("/run/orb-dhcp.pid");
-        let _ = fs::remove_file("/var/run/wpa_supplicant/wlan0");
-        return Ok(());
+fn teardown_runtime() {
+    if let Ok(c) = Control::open() {
+        let _ = c.cmd("DISABLE_NETWORK all");
     }
+    let _ = Command::new("ip")
+        .args(["link", "set", "wlan0", "down"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = Command::new("killall")
+        .args(["wpa_supplicant", "udhcpc"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = fs::remove_file("/run/orb-dhcp.pid");
+    let _ = fs::remove_file("/var/run/wpa_supplicant/wlan0");
+}
 
-    let _ = fs::remove_file(WIFI_DISABLED_FLAG);
+fn bringup_runtime() {
     let _ = Command::new("ip")
         .args(["link", "set", "wlan0", "up"])
         .stdout(Stdio::null())
@@ -109,6 +105,31 @@ pub fn set_enabled(enable: bool) -> Result<()> {
             .stderr(Stdio::null())
             .spawn();
     }
+}
+
+/// Temporarily tear down Wi-Fi for Auto-Idle without changing the persisted user preference.
+pub fn suspend_runtime() {
+    teardown_runtime();
+}
+
+/// Bring Wi-Fi back up after Auto-Idle if the user has not explicitly disabled Wi-Fi.
+pub fn resume_runtime() {
+    if !is_enabled() {
+        return;
+    }
+    bringup_runtime();
+}
+
+pub fn set_enabled(enable: bool) -> Result<()> {
+    if !enable {
+        fs::create_dir_all("/etc/orb-watch")?;
+        fs::write(WIFI_DISABLED_FLAG, b"1\n")?;
+        teardown_runtime();
+        return Ok(());
+    }
+
+    let _ = fs::remove_file(WIFI_DISABLED_FLAG);
+    bringup_runtime();
     Ok(())
 }
 

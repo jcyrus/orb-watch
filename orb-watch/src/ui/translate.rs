@@ -100,7 +100,7 @@ pub fn draw(
             draw_text_centered(
                 pixmap,
                 fonts,
-                if tap_mode { "Tap to stop" } else { "Release top" },
+                if tap_mode { "Auto · Tap send" } else { "Release top" },
                 180.0,
                 204.0,
                 15.0,
@@ -209,9 +209,9 @@ pub fn draw(
                     2.5,
                     Color::from_rgba8(48, 86, 82, 220),
                 );
-                draw_text_centered(pixmap, fonts, "HOLD TOP", 180.0, 160.0, 22.0, (232, 245, 242));
-                draw_text_centered(pixmap, fonts, "OR TAP", 180.0, 190.0, 18.0, (124, 212, 192));
-                draw_text_centered(pixmap, fonts, "Auto-detect", 180.0, 220.0, 14.0, (130, 150, 152));
+                draw_text_centered(pixmap, fonts, "TAP OR TOP", 180.0, 160.0, 22.0, (232, 245, 242));
+                draw_text_centered(pixmap, fonts, "Auto-send", 180.0, 190.0, 17.0, (124, 212, 192));
+                draw_text_centered(pixmap, fonts, "Auto-detect", 180.0, 218.0, 14.0, (130, 150, 152));
             }
         }
     }

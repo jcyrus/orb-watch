@@ -10,7 +10,7 @@ pub fn draw(
     transcript: &str,
 ) {
     match phase {
-        AiPhase::Listening => {
+        AiPhase::Listening { hands_free } => {
             // Dynamic glowing ring driven by real-time mic RMS amplitude
             let boost = (rms * 4.5).clamp(0.0, 1.0);
             let outer_r = 110.0 + boost * 42.0;
@@ -35,7 +35,20 @@ pub fn draw(
                 3.0,
                 Color::from_rgba8(140, 225, 255, 130),
             );
-            draw_text_centered(pixmap, font, "LISTENING", 180.0, 180.0, 26.0, (230, 245, 255));
+            draw_text_centered(pixmap, font, "LISTENING", 180.0, 168.0, 26.0, (230, 245, 255));
+            draw_text_centered(
+                pixmap,
+                font,
+                if hands_free {
+                    "Auto · Tap send"
+                } else {
+                    "Release to send"
+                },
+                180.0,
+                206.0,
+                15.0,
+                (145, 210, 240),
+            );
         }
         AiPhase::Thinking => {
             let start = ((tick % 60) as f32) / 60.0;
@@ -87,7 +100,7 @@ pub fn draw_transcript(pixmap: &mut Pixmap, font: &FontSet, text: &str, scroll: 
     draw_arc(pixmap, 180.0, 180.0, 171.0, 0.0, 0.999, 2.5, Color::from_rgba8(70, 80, 95, 160));
     if text.is_empty() {
         draw_text_centered(pixmap, font, "NO REPLY YET", 180.0, 166.0, 22.0, (165, 180, 195));
-        draw_text_centered(pixmap, font, "Hold top to talk", 180.0, 202.0, 16.0, (110, 155, 185));
+        draw_text_centered(pixmap, font, "Tap or press top", 180.0, 202.0, 16.0, (110, 155, 185));
     } else {
         draw_wrapped_lines(pixmap, font, text, scroll, 22.0);
     }

@@ -48,14 +48,19 @@ echo 1 > /sys/module/decon/parameters/r800_keep_panel_on 2>/dev/null || true
 echo 0 > /sys/class/sensors/ssp_sensor/enable 2>/dev/null || true
 echo 0 > /sys/class/gps/gps/gps_pwr_en 2>/dev/null || true
 
-# Apply persisted Deep Idle tuning (opt-in via /etc/orb-watch/deep-idle)
-if [ -f /etc/orb-watch/deep-idle ]; then
+# Apply runtime Deep Idle tuning by default (opt-out via /etc/orb-watch/deep-idle-disabled)
+if [ ! -f /etc/orb-watch/deep-idle-disabled ]; then
     for c in 0 1; do echo 0 > /sys/devices/system/cpu/cpu$c/cpuidle/state1/disable 2>/dev/null || true; done
     (
-        echo 1 > /sys/module/abox/parameters/r800_rtpm_poweroff 2>/dev/null || true
-        echo on > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
         sleep 25
-        echo auto > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
+        if [ ! -f /etc/orb-watch/deep-idle-disabled ]; then
+            echo 1 > /sys/module/abox/parameters/r800_rtpm_poweroff 2>/dev/null || true
+            echo on > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
+            sleep 1
+            echo auto > /sys/devices/platform/14a50000.abox/power/control 2>/dev/null || true
+            [ -x /usr/local/bin/audio-ctl.sh ] && /usr/local/bin/audio-ctl.sh spk-off 2>/dev/null || true
+            [ -x /usr/local/bin/audio-ctl.sh ] && /usr/local/bin/audio-ctl.sh mic-off 2>/dev/null || true
+        fi
     ) &
 fi
 
@@ -154,7 +159,6 @@ if [ ! -f /etc/orb-watch/wifi-disabled ]; then
                 fi
                 sleep 2
             done
-            ntpd -p pool.ntp.org >>/tmp/ntp.log 2>&1 &
             touch /run/boot-ok
             echo off > /proc/r800_deadman 2>/dev/null || true
             log "boot-ok, watchdog disarmed"
@@ -183,14 +187,15 @@ fi
 
 # ---- orb-ble-tether daemon (userspace BLE L2CAP CoC + tun0 supervisor loop) ----
 mkdir -p /etc/orb-ble /run/orb-ble
+[ -p /run/orb-ble/wake.fifo ] || mkfifo /run/orb-ble/wake.fifo
 (
     while :; do
-        if [ -f /etc/orb-ble/disabled ]; then
+        if [ -f /etc/orb-ble/disabled ] || [ -f /run/orb-ble/idle-paused ]; then
             for r in /sys/class/rfkill/rfkill*; do
                 [ "$(cat "$r/type" 2>/dev/null)" = "bluetooth" ] && echo 0 > "$r/state" 2>/dev/null || true
             done
             rm -f /run/orb-ble/status.json
-            sleep 5
+            read -r _ < /run/orb-ble/wake.fifo 2>/dev/null || sleep 30
         elif [ -x /usr/local/bin/orb-ble-tether ]; then
             if [ -f /tmp/orb-ble-tether.log ] && [ "$(wc -c < /tmp/orb-ble-tether.log 2>/dev/null || echo 0)" -gt 262144 ]; then
                 tail -c 65536 /tmp/orb-ble-tether.log > /tmp/orb-ble-tether.log.tmp && mv /tmp/orb-ble-tether.log.tmp /tmp/orb-ble-tether.log

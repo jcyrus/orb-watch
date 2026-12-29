@@ -35,7 +35,7 @@ pub const SERVICE_UUID_LE: [u8; 16] = [
 
 const CONNECTIONS_MAX: usize = 1;
 const L2CAP_CHANNELS_MAX: usize = 4;
-const IDLE_CI_THRESHOLD: Duration = Duration::from_secs(45);
+const IDLE_CI_THRESHOLD: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone)]
 pub struct BleTelemetry {
@@ -537,6 +537,7 @@ pub async fn run_ble_local(
 
     let mut rx_bytes_total: u64 = 0;
     let mut tx_bytes_total: u64 = 0;
+    let mut fast_adv = true;
 
     let app_fut = async {
         loop {
@@ -550,6 +551,7 @@ pub async fn run_ble_local(
                     let _ = stack.remove_bond_information(b.identity);
                 }
                 let _ = fs::remove_file(bond_path);
+                fast_adv = true;
             }
 
             let mut tel = BleTelemetry {
@@ -568,10 +570,18 @@ pub async fn run_ble_local(
             while to_ble_rx.try_recv().is_ok() {}
             while ai_to_ble_rx.try_recv().is_ok() {}
 
-            log::info!("advertising as 'orb-watch' (bonded={})", !bonds.is_empty());
+            let (adv_min_ms, adv_max_ms, adv_timeout_secs) = if fast_adv {
+                (100, 200, 60)
+            } else {
+                (800, 1200, 300)
+            };
+            log::info!(
+                "advertising as 'orb-watch' (bonded={}, fast={fast_adv}, {adv_min_ms}-{adv_max_ms}ms)",
+                !bonds.is_empty()
+            );
             let adv_params = AdvertisementParameters {
-                interval_min: embassy_time::Duration::from_millis(100),
-                interval_max: embassy_time::Duration::from_millis(200),
+                interval_min: embassy_time::Duration::from_millis(adv_min_ms),
+                interval_max: embassy_time::Duration::from_millis(adv_max_ms),
                 ..Default::default()
             };
             let acceptor = peripheral
@@ -587,17 +597,24 @@ pub async fn run_ble_local(
 
             let conn = tokio::select! {
                 res = acceptor.accept() => {
+                    fast_adv = true;
                     res.map_err(|e| anyhow::anyhow!("accept failed: {e:?}"))?
                 }
                 _ = repair_notify.notified() => {
+                    fast_adv = true;
                     continue;
                 }
                 _ = shutdown_notify.notified() => {
                     log::info!("shutdown requested while advertising");
                     return Ok(());
                 }
-                _ = tokio::time::sleep(Duration::from_secs(300)) => {
-                    log::info!("refreshing BLE advertising");
+                _ = tokio::time::sleep(Duration::from_secs(adv_timeout_secs)) => {
+                    if fast_adv {
+                        fast_adv = false;
+                        log::info!("stepping down BLE advertising to slow idle interval (800-1200ms)");
+                    } else {
+                        log::info!("refreshing BLE advertising");
+                    }
                     continue;
                 }
             };
@@ -661,7 +678,7 @@ pub async fn run_ble_local(
             let mut send_timeouts: u8 = 0;
             let mut is_idle_ci = false;
             let mut last_wake_sent = Instant::now() - Duration::from_secs(10);
-            let mut ci_tick = tokio::time::interval(Duration::from_secs(3));
+            let mut ci_tick = tokio::time::interval(Duration::from_secs(5));
 
             loop {
                 if shutdown_flag.load(Ordering::SeqCst) {
@@ -949,6 +966,7 @@ pub async fn run_ble_local(
                     rx_closed_notify.notify_one();
                 };
 
+                let mut l2cap_ci_tick = tokio::time::interval(Duration::from_secs(10));
                 let ctrl_tx_fut = async {
                     let mut exit_reason: Option<L2capSessionExit> = None;
                     let mut staged_tx: Option<Frame> = None;
@@ -1118,10 +1136,13 @@ pub async fn run_ble_local(
                                         }
                                         None
                                     }
-                                    _ = ci_tick.tick() => {
-                                        tel.rx_bytes = rx_bytes_total + rx_bytes_delta.load(Ordering::Relaxed);
-                                        tel.tx_bytes = tx_bytes_total;
-                                        let _ = telemetry_tx.send(tel.clone());
+                                    _ = l2cap_ci_tick.tick() => {
+                                        let next_rx = rx_bytes_total + rx_bytes_delta.load(Ordering::Relaxed);
+                                        if tel.rx_bytes != next_rx || tel.tx_bytes != tx_bytes_total {
+                                            tel.rx_bytes = next_rx;
+                                            tel.tx_bytes = tx_bytes_total;
+                                            let _ = telemetry_tx.send(tel.clone());
+                                        }
                                         if !is_idle_ci && last_traffic_cell.get().elapsed() >= IDLE_CI_THRESHOLD {
                                             is_idle_ci = true;
                                             let _ = tokio::time::timeout(

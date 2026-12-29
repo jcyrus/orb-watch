@@ -8,14 +8,16 @@ pub enum AppId {
     Assistant,
     Timer,
     Level,
+    KeyCard,
     Settings,
 }
 
-pub const ALL: [AppId; 5] = [
+pub const ALL: [AppId; 6] = [
     AppId::Translate,
     AppId::Assistant,
     AppId::Timer,
     AppId::Level,
+    AppId::KeyCard,
     AppId::Settings,
 ];
 
@@ -26,6 +28,7 @@ impl AppId {
             Self::Assistant => "Assistant",
             Self::Timer => "Timer",
             Self::Level => "Level",
+            Self::KeyCard => "NFC Card",
             Self::Settings => "Settings",
         }
     }
@@ -36,6 +39,7 @@ impl AppId {
             Self::Assistant => (96, 188, 255),
             Self::Timer => (246, 193, 111),
             Self::Level => (146, 220, 197),
+            Self::KeyCard => (104, 232, 166),
             Self::Settings => (196, 206, 210),
         }
     }
@@ -52,6 +56,7 @@ impl AppId {
                 None => "Countdown".to_string(),
             },
             Self::Level => "Bubble level".to_string(),
+            Self::KeyCard => "Tap to share".to_string(),
             Self::Settings => "Power & switches".to_string(),
         }
     }

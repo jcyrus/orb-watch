@@ -1,7 +1,6 @@
-//! Dedicated Translator app state, token-minimized prompts, and client-side silence gate.
+//! Dedicated Translator app state and token-minimized prompts.
 
 use crate::config::LanguagePair;
-use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslateOutput {
@@ -105,46 +104,6 @@ If speech is silent or unintelligible, return empty output.",
     )
 }
 
-/// Suppresses leading silence before speech starts while keeping a 2-chunk (200 ms) pre-roll
-/// so the opening consonant is never clipped.
-pub struct SilenceGate {
-    threshold: f32,
-    pre_roll: VecDeque<Vec<u8>>,
-    opened: bool,
-}
-
-impl SilenceGate {
-    pub fn new(threshold: f32) -> Self {
-        Self {
-            threshold: threshold.max(0.0),
-            pre_roll: VecDeque::with_capacity(2),
-            opened: false,
-        }
-    }
-
-    pub fn push(&mut self, pcm: Vec<u8>, rms: f32) -> Vec<Vec<u8>> {
-        if self.opened {
-            return vec![pcm];
-        }
-        if rms >= self.threshold {
-            self.opened = true;
-            let mut out: Vec<Vec<u8>> = self.pre_roll.drain(..).collect();
-            out.push(pcm);
-            return out;
-        }
-        if self.pre_roll.len() == 2 {
-            self.pre_roll.pop_front();
-        }
-        self.pre_roll.push_back(pcm);
-        Vec::new()
-    }
-
-    #[cfg(test)]
-    pub fn heard_speech(&self) -> bool {
-        self.opened
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,22 +122,6 @@ mod tests {
         assert!(tp.contains("English") && tp.contains("Chinese"));
         assert!(tp.contains("transliterate"));
         assert!(tp.split_whitespace().count() <= 58);
-    }
-
-    #[test]
-    fn silence_gate_drops_pure_silence_and_keeps_two_chunk_preroll() {
-        let mut gate = SilenceGate::new(0.01);
-        assert!(gate.push(vec![1], 0.002).is_empty());
-        assert!(gate.push(vec![2], 0.003).is_empty());
-        assert!(gate.push(vec![3], 0.004).is_empty());
-        assert!(!gate.heard_speech());
-
-        let flushed = gate.push(vec![4], 0.02);
-        assert!(gate.heard_speech());
-        assert_eq!(flushed, vec![vec![2], vec![3], vec![4]]);
-
-        let next = gate.push(vec![5], 0.001);
-        assert_eq!(next, vec![vec![5]]);
     }
 
     #[test]

@@ -185,6 +185,14 @@ fn draw_icon(pixmap: &mut Pixmap, app: AppId, cx: f32, cy: f32, col: Color) {
             draw_line(pixmap, cx, cy - 12.0, cx, cy + 12.0, 1.5, col);
             fill_circle(pixmap, cx + 3.0, cy - 2.0, 3.0, col);
         }
+        AppId::KeyCard => {
+            draw_line(pixmap, cx - 9.0, cy - 6.0, cx + 9.0, cy - 6.0, 2.0, col);
+            draw_line(pixmap, cx + 9.0, cy - 6.0, cx + 9.0, cy + 6.0, 2.0, col);
+            draw_line(pixmap, cx + 9.0, cy + 6.0, cx - 9.0, cy + 6.0, 2.0, col);
+            draw_line(pixmap, cx - 9.0, cy + 6.0, cx - 9.0, cy - 6.0, 2.0, col);
+            fill_circle(pixmap, cx - 4.0, cy + 1.0, 2.2, col);
+            draw_arc(pixmap, cx + 2.0, cy, 4.5, 0.08, 0.42, 1.8, col);
+        }
         AppId::Settings => {
             for (dy, knob_dx) in [(-6.5f32, -4.0f32), (0.0, 4.5), (6.5, -2.0)] {
                 draw_line(pixmap, cx - 9.5, cy + dy, cx + 9.5, cy + dy, 2.0, col);
@@ -200,12 +208,16 @@ mod tests {
 
     #[test]
     fn hit_test_covers_center_all_nodes_and_dead_zone() {
-        assert_eq!(hit_test(180, 180, 5), Some(DrawerHit::Center));
-        for i in 0..5 {
-            let (nx, ny) = node_center(i, 5);
-            assert_eq!(hit_test(nx.round() as i32, ny.round() as i32, 5), Some(DrawerHit::App(i)));
+        let count = apps::ALL.len();
+        assert_eq!(hit_test(180, 180, count), Some(DrawerHit::Center));
+        for i in 0..count {
+            let (nx, ny) = node_center(i, count);
+            assert_eq!(
+                hit_test(nx.round() as i32, ny.round() as i32, count),
+                Some(DrawerHit::App(i))
+            );
         }
         // Corner outside bezel ring
-        assert_eq!(hit_test(12, 12, 5), None);
+        assert_eq!(hit_test(12, 12, count), None);
     }
 }

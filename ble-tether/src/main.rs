@@ -137,10 +137,16 @@ fn read_wifi_up() -> bool {
     let oper_up = fs::read_to_string("/sys/class/net/wlan0/operstate")
         .map(|s| s.trim() == "up")
         .unwrap_or(false);
+    if !oper_up {
+        return false;
+    }
     let carrier_up = fs::read_to_string("/sys/class/net/wlan0/carrier")
         .map(|s| s.trim() == "1")
-        .unwrap_or(oper_up);
-    oper_up && carrier_up && wifi_coord::is_wpa_completed().unwrap_or(true)
+        .unwrap_or(true);
+    if !carrier_up {
+        return false;
+    }
+    wifi_coord::is_wpa_completed().unwrap_or(true)
 }
 
 fn write_status(path: &PathBuf, tel: &BleTelemetry, wifi_paused: bool) {
@@ -303,14 +309,27 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Status writer + Wi-Fi scan pause coordinator
+    // Status writer + Wi-Fi scan pause coordinator (adaptive cadence to avoid idle wakeups)
+    const IDLE_TICK: Duration = Duration::from_secs(10);
+    const TRANSITION_TICK: Duration = Duration::from_secs(2);
+    const STATUS_HEARTBEAT: Duration = Duration::from_secs(15);
+
     let status_file = cfg.status_file.clone();
     let ai_sock_cleanup = cfg.ai_sock.clone();
     let mut wifi_policy = WifiPausePolicy::new();
     let mut wifi_down_streak: u8 = 0;
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_status_snapshot: Option<(bool, bool, bool, bool, u64, u64)> = None;
+    let mut last_status_write = Instant::now() - STATUS_HEARTBEAT;
 
     loop {
+        let tel_now = telemetry_rx.borrow().clone();
+        let next_cadence = if (1..3).contains(&wifi_down_streak)
+            || (tel_now.connected && !tel_now.l2cap_open)
+        {
+            TRANSITION_TICK
+        } else {
+            IDLE_TICK
+        };
         tokio::select! {
             _ = shutdown_notify.notified() => {
                 log::info!("SIGTERM/SIGINT received: clearing tun0 routes and exiting");
@@ -320,7 +339,7 @@ async fn main() -> Result<()> {
                 let _ = fs::remove_file(&ai_sock_cleanup);
                 return Ok(());
             }
-            _ = tick.tick() => {
+            _ = tokio::time::sleep(next_cadence) => {
                 let _ = battery_tx.send(read_battery_pct());
                 let tel = telemetry_rx.borrow().clone();
                 let _ = l2cap_open_tx.send(tel.l2cap_open);
@@ -332,7 +351,13 @@ async fn main() -> Result<()> {
                 ));
                 let action = wifi_policy.update(tel.connected, read_docked(), wifi_up, Instant::now());
                 apply_wpa_action(action);
-                write_status(&status_file, &tel, wifi_policy.is_paused());
+                let paused = wifi_policy.is_paused();
+                let snap = (tel.connected, tel.l2cap_open, tel.bonded, paused, tel.rx_bytes, tel.tx_bytes);
+                if last_status_snapshot != Some(snap) || last_status_write.elapsed() >= STATUS_HEARTBEAT {
+                    write_status(&status_file, &tel, paused);
+                    last_status_snapshot = Some(snap);
+                    last_status_write = Instant::now();
+                }
                 if ble_thread.is_finished() || net_task.is_finished() || ai_relay_task.is_finished() {
                     break;
                 }
@@ -348,7 +373,13 @@ async fn main() -> Result<()> {
                 ));
                 let action = wifi_policy.update(tel.connected, read_docked(), wifi_up, Instant::now());
                 apply_wpa_action(action);
-                write_status(&status_file, &tel, wifi_policy.is_paused());
+                let paused = wifi_policy.is_paused();
+                let snap = (tel.connected, tel.l2cap_open, tel.bonded, paused, tel.rx_bytes, tel.tx_bytes);
+                if last_status_snapshot != Some(snap) || last_status_write.elapsed() >= STATUS_HEARTBEAT {
+                    write_status(&status_file, &tel, paused);
+                    last_status_snapshot = Some(snap);
+                    last_status_write = Instant::now();
+                }
             }
         }
     }

@@ -8,10 +8,15 @@ dock_rotation = 1          # 0=0°, 1=90° CW (upright on Samsung wireless dock)
 default_face = "digital"   # "digital" | "analog"
 font_path = "/etc/orb-watch/font.ttf"
 fallback_font_path = "/etc/orb-watch/font-fallback.ttf"  # Optional Noto CJK/Thai/Arabic TTF
+medium_font_path = "/usr/share/fonts/inter/Inter-Medium.otf"  # Watchface numerals/labels; "" = use font_path
 
 [audio]
 speaker_volume = 0.85      # 0.0..1.5 software gain applied before aplay
 audio_ctl = "/usr/local/bin/audio-ctl.sh"
+vad_rms_threshold = 0.008  # Base RMS floor for AI Assistant speech detection
+vad_min_speech_ms = 200    # Minimum voiced audio to confirm speech (rejects taps/clicks)
+vad_end_silence_ms = 950   # Trailing silence before auto-submitting in hands-free mode
+vad_no_speech_timeout_ms = 7000  # Cancel hands-free listening if no speech is detected
 
 [ai]
 provider = "gemini_live"   # "gemini_live" | "groq"
@@ -37,3 +42,10 @@ a = "English"
 a_code = "EN"
 b = "Chinese"
 b_code = "ZH"
+
+[idle]
+enabled = true             # Auto-Idle: runtime-suspend Wi-Fi & BLE when screen sleeps off charger
+radio_sleep_secs = 90      # Seconds with screen off before entering Tier 2 (radios asleep)
+suspend_enabled = false    # Opt-in Tier 3 kernel suspend-to-RAM (button/bezel/dock wake)
+suspend_secs = 180         # Seconds in Tier 2 before entering Tier 3 RAM sleep
+suspend_full_pd_off = false  # false = safe Light Suspend; true = full MIF-off power domain sleep
