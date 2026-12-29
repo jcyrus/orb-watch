@@ -25,9 +25,12 @@ fi
 
 BIN="target/aarch64-unknown-linux-musl/release/orb-watch"
 echo "[2/3] Streaming $BIN ($(du -h "$BIN" | cut -f1)) to root@${WATCH_IP}..."
-ssh "root@${WATCH_IP}" 'cat > /usr/local/bin/orb-watch.new && chmod 755 /usr/local/bin/orb-watch.new && mv /usr/local/bin/orb-watch.new /usr/local/bin/orb-watch && (killall orb-watch 2>/dev/null || true)' < "$BIN"
+if ! ssh -o ConnectTimeout=8 "root@${WATCH_IP}" 'if [ -f /run/orb-watch/update-mode ]; then echo "30 Uploading orb-watch" > /run/orb-watch/update-progress; fi; cat > /usr/local/bin/orb-watch.new && chmod 755 /usr/local/bin/orb-watch.new && mv /usr/local/bin/orb-watch.new /usr/local/bin/orb-watch && (if [ -f /run/orb-watch/update-mode ]; then echo "75 Restarting orb-watch" > /run/orb-watch/update-progress; fi) && (killall orb-watch 2>/dev/null || true)' < "$BIN"; then
+    echo "hint: enable Settings -> System -> Ready for Update on the watch first" >&2
+    exit 1
+fi
 
 echo "[3/3] Waiting for alpine-init supervisor to respawn orb-watch..."
 sleep 3
-ssh "root@${WATCH_IP}" "ps | grep '[o]rb-watch' || true"
+ssh -o ConnectTimeout=8 "root@${WATCH_IP}" "if [ -f /run/orb-watch/update-mode ]; then echo '100 orb-watch updated' > /run/orb-watch/update-progress; fi; ps | grep '[o]rb-watch' || true"
 echo "Deployed! Watch logs with: ssh root@${WATCH_IP} tail -f /tmp/orb-watch.log"

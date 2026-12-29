@@ -15,7 +15,7 @@ mount -t sysfs sysfs /sys 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mount -t tmpfs -o mode=755 tmpfs /run 2>/dev/null || true
 mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null || true
-mkdir -p /run/wpa_supplicant /var/run/wpa_supplicant
+mkdir -p /run/wpa_supplicant /var/run/wpa_supplicant /run/orb-watch
 
 hostname orb-watch
 
@@ -136,13 +136,17 @@ else
     fi
 fi
 
-# ---- SSH (Dropbear, key-only auth) ----
-if [ -f /etc/orb-watch/ssh-disabled ]; then
-    log "SSH disabled by user preference; skipping dropbear"
-else
+# ---- SSH (Dropbear, key-only auth — OFF by default; on-demand via watch Update Mode) ----
+if [ ! -x /usr/local/bin/orb-watch ] || [ -f /etc/orb-watch/ssh-always-on ]; then
     mkdir -p /etc/dropbear
     dropbear -R -s -E -p 22 >/tmp/dropbear.log 2>&1 &
-    log "dropbear SSH started on :22"
+    if [ ! -x /usr/local/bin/orb-watch ]; then
+        log "dropbear SSH started on :22 (bootstrap: orb-watch binary missing)"
+    else
+        log "dropbear SSH started on :22 (/etc/orb-watch/ssh-always-on)"
+    fi
+else
+    log "SSH off by default (enable Update Mode on watch or touch /etc/orb-watch/ssh-always-on)"
 fi
 
 # Wait briefly for IP, then sync NTP time (required for TLS & minimalist clock) and disarm deadman

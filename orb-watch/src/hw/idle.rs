@@ -36,6 +36,7 @@ pub struct IdleInputs {
     pub screen_on: bool,
     pub turn_busy: bool,
     pub ssh_active: bool,
+    pub update_mode: bool,
     pub menu_connecting: bool,
     pub nfc_active: bool,
     pub level_active: bool,
@@ -215,6 +216,7 @@ impl IdlePolicy {
         let off_since = *self.screen_off_since.get_or_insert(inp.now);
         let inhibited = inp.turn_busy
             || inp.ssh_active
+            || inp.update_mode
             || inp.menu_connecting
             || inp.nfc_active
             || inp.level_active;
@@ -222,7 +224,7 @@ impl IdlePolicy {
         if self.radios_asleep {
             self.tier = IdleTier::DeepIdle;
             let deep_since = *self.deep_idle_since.get_or_insert(inp.now);
-            if !inp.auto_idle_enabled {
+            if !inp.auto_idle_enabled || inp.update_mode {
                 self.request_radios_wake(inp.now);
                 return IdleAction::WakeRadios;
             }
@@ -379,6 +381,7 @@ mod tests {
             screen_on: false,
             turn_busy: false,
             ssh_active: false,
+            update_mode: false,
             menu_connecting: false,
             nfc_active: false,
             level_active: false,
@@ -550,6 +553,35 @@ mod tests {
         off.auto_idle_enabled = false;
         assert_eq!(p.evaluate(off), IdleAction::WakeRadios);
         assert!(!p.radios_asleep());
+    }
+
+    #[test]
+    fn update_mode_inhibits_deep_idle_and_mem_suspend_and_wakes_asleep_radios() {
+        let t0 = Instant::now();
+        let mut p = IdlePolicy::new();
+        let mut um = inputs(t0);
+        um.update_mode = true;
+        um.suspend_ram_enabled = true;
+        assert_eq!(p.evaluate(um), IdleAction::None);
+        assert_eq!(p.tier(), IdleTier::ScreenOff);
+
+        um.now = t0 + Duration::from_secs(600);
+        assert_eq!(p.evaluate(um), IdleAction::None);
+        assert!(!p.radios_asleep());
+        assert_eq!(p.tier(), IdleTier::ScreenOff);
+
+        // Entering Update Mode while radios are already asleep wakes them immediately
+        let mut p2 = IdlePolicy::new();
+        p2.evaluate(inputs(t0));
+        assert_eq!(
+            p2.evaluate(inputs(t0 + Duration::from_secs(90))),
+            IdleAction::EnterDeepIdle
+        );
+        let mut wake = inputs(t0 + Duration::from_secs(100));
+        wake.update_mode = true;
+        assert_eq!(p2.evaluate(wake), IdleAction::WakeRadios);
+        assert!(!p2.radios_asleep());
+        assert_eq!(p2.tier(), IdleTier::Active);
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub const BLE_IDLE_PAUSED_FLAG: &str = "/run/orb-ble/idle-paused";
 pub const BLE_WAKE_FIFO: &str = "/run/orb-ble/wake.fifo";
 pub const GPS_DISABLED_FLAG: &str = "/etc/orb-watch/gps-disabled";
 pub const NFC_DISABLED_FLAG: &str = "/etc/orb-watch/nfc-disabled";
-pub const SSH_DISABLED_FLAG: &str = "/etc/orb-watch/ssh-disabled";
+pub const SSH_ALWAYS_ON_FLAG: &str = "/etc/orb-watch/ssh-always-on";
 pub const DEEP_IDLE_DISABLED_FLAG: &str = "/etc/orb-watch/deep-idle-disabled";
 pub const SUSPEND_ENABLED_FLAG: &str = "/etc/orb-watch/suspend-enabled";
 
@@ -42,6 +42,7 @@ pub struct PowerSaverSnapshot {
     pub gps_enabled: bool,
     #[serde(default = "default_true")]
     pub nfc_enabled: bool,
+    #[serde(default)]
     pub ssh_enabled: bool,
     pub wrist_brightness: u32,
     pub wrist_sleep_secs: u64,
@@ -183,11 +184,11 @@ pub fn gps_status_label() -> &'static str {
     }
 }
 
-pub fn ssh_enabled() -> bool {
-    !Path::new(SSH_DISABLED_FLAG).exists()
+pub fn ssh_always_on() -> bool {
+    Path::new(SSH_ALWAYS_ON_FLAG).exists()
 }
 
-fn dropbear_running() -> bool {
+pub fn dropbear_running() -> bool {
     Command::new("pidof")
         .arg("dropbear")
         .stdout(Stdio::null())
@@ -197,32 +198,39 @@ fn dropbear_running() -> bool {
         .unwrap_or(false)
 }
 
-pub fn set_ssh_enabled(enable: bool) -> bool {
-    if !enable {
-        if !write_flag("/etc/orb-watch", SSH_DISABLED_FLAG, true) {
-            return false;
-        }
-        let _ = Command::new("killall")
-            .arg("dropbear")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        true
-    } else {
-        if !write_flag("/etc/orb-watch", SSH_DISABLED_FLAG, false) {
-            return false;
-        }
-        if !dropbear_running() {
-            let _ = fs::create_dir_all("/etc/dropbear");
-            let _ = Command::new("dropbear")
-                .args(["-R", "-s", "-E", "-p", "22"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-        }
-        true
+/// Start Dropbear transiently for Update Mode without creating any persistent boot flag.
+/// Uses `.status()` because Dropbear daemonizes itself without `-F` (reaping the parent cleanly).
+pub fn start_dropbear_transient() -> bool {
+    if dropbear_running() {
+        return true;
     }
+    let _ = fs::create_dir_all("/etc/dropbear");
+    let stderr = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/dropbear.log")
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    Command::new("dropbear")
+        .args(["-R", "-s", "-E", "-p", "22"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Stop Dropbear transiently when leaving Update Mode.
+pub fn stop_dropbear_transient() -> bool {
+    let ok = Command::new("killall")
+        .arg("dropbear")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok || !dropbear_running()
 }
 
 pub fn parse_uptime_secs(raw: &str) -> Option<f64> {
@@ -410,13 +418,12 @@ pub fn toggle_power_saver(
             ble_is_enabled(),
             gps_hub_enabled(),
             nfc_enabled(),
-            ssh_enabled(),
+            ssh_always_on(),
         );
         let _ = wifi::set_enabled(false);
         let _ = set_ble_enabled(false);
         let _ = set_gps_hub_enabled(false);
         let _ = set_nfc_enabled(false);
-        let _ = set_ssh_enabled(false);
         *snapshot = Some(snap);
         true
     } else {
@@ -435,9 +442,6 @@ pub fn toggle_power_saver(
         }
         if snap.nfc_enabled {
             let _ = set_nfc_enabled(true);
-        }
-        if snap.ssh_enabled {
-            let _ = set_ssh_enabled(true);
         }
         true
     }

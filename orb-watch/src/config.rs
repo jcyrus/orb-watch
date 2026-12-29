@@ -22,6 +22,7 @@ pub struct IdleConfig {
     pub suspend_enabled: bool,
     pub suspend_secs: u64,
     pub suspend_full_pd_off: bool,
+    pub update_mode_timeout_secs: u64,
 }
 
 impl Default for IdleConfig {
@@ -32,6 +33,7 @@ impl Default for IdleConfig {
             suspend_enabled: false,
             suspend_secs: 180,
             suspend_full_pd_off: false,
+            update_mode_timeout_secs: 900,
         }
     }
 }
@@ -286,6 +288,7 @@ wrist_sleep_secs = 10
         assert!(!cfg.idle.suspend_enabled);
         assert_eq!(cfg.idle.suspend_secs, 180);
         assert!(!cfg.idle.suspend_full_pd_off);
+        assert_eq!(cfg.idle.update_mode_timeout_secs, 900);
 
         let custom = r#"
 [idle]
@@ -294,6 +297,7 @@ radio_sleep_secs = 45
 suspend_enabled = true
 suspend_secs = 120
 suspend_full_pd_off = true
+update_mode_timeout_secs = 600
 "#;
         let cfg2 = Config::from_toml_str(custom).expect("parse custom idle");
         assert!(!cfg2.idle.enabled);
@@ -301,5 +305,6 @@ suspend_full_pd_off = true
         assert!(cfg2.idle.suspend_enabled);
         assert_eq!(cfg2.idle.suspend_secs, 120);
         assert!(cfg2.idle.suspend_full_pd_off);
+        assert_eq!(cfg2.idle.update_mode_timeout_secs, 600);
     }
 }

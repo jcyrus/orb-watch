@@ -30,6 +30,11 @@ use crate::hw::power::{
 use crate::hw::switches::{
     apply_deep_idle, ble_is_enabled, deep_idle_enabled, force_gps_standby, gps_hub_enabled,
     nfc_enabled, set_ble_enabled, set_gps_hub_enabled, suspend_ram_enabled, toggle_power_saver,
+    wlan_ip_label,
+};
+use crate::hw::update_mode::{
+    start_runtime_services, stop_runtime_services, uptime_secs_now, UpdateModeManager,
+    UpdateModeTick,
 };
 use crate::settings::ActionOutcome;
 use crate::translate::{TranslateOutput, TranslatePhase, TranslatorState};
@@ -38,6 +43,7 @@ use crate::ui::nfc::KeyCardHit;
 use crate::ui::settings::SettingsHit;
 use crate::ui::shade::ShadeHit;
 use crate::ui::translate::TranslateHit;
+use crate::ui::update_mode::UpdateModeHit;
 use crate::ui::{wrap_text_px, AiPhase, ClockFace, RenderContext, Renderer, ScreenView};
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -166,6 +172,7 @@ async fn main() -> Result<()> {
 
     let (level_tx, mut level_rx) = mpsc::channel(1);
     let mut wake_touch = false;
+    let mut wake_bottom = false;
     let mut shade_origin = 0;
     let mut quick_focus: Option<usize> = None;
     let mut settling: Option<ui::shade::Settle> = None;
@@ -187,6 +194,8 @@ async fn main() -> Result<()> {
 
     let mut power = read_power_state();
     let mut idle = IdlePolicy::new();
+    let mut update_mode = UpdateModeManager::new();
+    let mut update_ip = String::from("None");
     let mut power_uevent_rx = spawn_power_uevent_watcher();
     let mut last_dock_ntp_sync: Option<Instant> = None;
     let mut face = if cfg.display.default_face == "analog" {
@@ -195,6 +204,16 @@ async fn main() -> Result<()> {
         ClockFace::Digital
     };
     let mut view = ScreenView::Clock(face);
+    if update_mode.restore_on_startup(uptime_secs_now()) {
+        eprintln!("[update-mode] restored active session across restart");
+        tokio::task::spawn_blocking(start_runtime_services);
+        power = read_power_state();
+        power.update_mode_active = true;
+        if power.wifi_up {
+            update_ip = wlan_ip_label();
+        }
+        view = ScreenView::UpdateMode;
+    }
     let mut volume = cfg.audio.speaker_volume;
     let mut dock_bright = false;
     let mut dirty = true;
@@ -220,9 +239,13 @@ async fn main() -> Result<()> {
     } else {
         cfg.display.wrist_brightness
     });
-    sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked);
+    sync_wifi_power_save(
+        &mut wifi_power_save,
+        power.wifi_up,
+        !power.docked && !update_mode.is_active(),
+    );
 
-    let mut next_power_tick = Instant::now() + Duration::from_secs(2);
+    let mut next_power_tick = Instant::now() + Duration::from_secs(if update_mode.is_active() { 1 } else { 2 });
     let mut power_event_now = false;
 
     loop {
@@ -279,6 +302,11 @@ async fn main() -> Result<()> {
                     Some(last_clock_draw + Duration::from_millis(50))
                 }
                 ScreenView::KeyCard => Some(last_clock_draw + Duration::from_millis(150)),
+                ScreenView::UpdateMode
+                    if update_mode.has_live_animation(power.wifi_up, &update_ip) =>
+                {
+                    Some(last_clock_draw + Duration::from_millis(80))
+                }
                 _ => None,
             }
         };
@@ -471,6 +499,12 @@ async fn main() -> Result<()> {
                             dirty = true;
                             continue;
                         }
+                        // Swipe down on UpdateMode -> minimize to Clock (keeps Update Mode active)
+                        if matches!(view, ScreenView::UpdateMode) && dy > 40 && dy.abs() > dx {
+                            view = ScreenView::Clock(face);
+                            dirty = true;
+                            continue;
+                        }
 
                         if dx > 24 || dy.abs() > 24 {
                             continue;
@@ -489,6 +523,7 @@ async fn main() -> Result<()> {
                                         power = read_power_state();
                                         power.idle_label = idle.tier().label();
                                         power.ram_sleeps = idle.suspend_count();
+                                        power.update_mode_active = update_mode.is_active();
                                         vibrate_ui_ms(18, prefs.haptics_enabled);
                                         quick_focus = Some(0);
                                         view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
@@ -502,6 +537,7 @@ async fn main() -> Result<()> {
                                         power = read_power_state();
                                         power.idle_label = idle.tier().label();
                                         power.ram_sleeps = idle.suspend_count();
+                                        power.update_mode_active = update_mode.is_active();
                                         vibrate_ui_ms(18, prefs.haptics_enabled);
                                         quick_focus = Some(1);
                                         view = quick_view(&cfg, &power, &prefs, dock_bright, face, quick_focus);
@@ -571,6 +607,22 @@ async fn main() -> Result<()> {
                                     let _ = fb.set_power(false);
                                     graceful_poweroff();
                                 }
+                                ActionOutcome::EnterUpdateMode => {
+                                    enter_update_mode(
+                                        &mut update_mode,
+                                        &mut idle,
+                                        &mut power,
+                                        &mut update_ip,
+                                        &mut wifi_power_save,
+                                        &mut menu,
+                                        &mut view,
+                                        &mut next_power_tick,
+                                        &cfg,
+                                        prefs.haptics_enabled,
+                                    );
+                                    dirty = true;
+                                    continue;
+                                }
                                 ActionOutcome::Toggled => {
                                     vibrate_ui_ms(18, prefs.haptics_enabled);
                                     if wifi::is_enabled() || ble_is_enabled() {
@@ -579,6 +631,7 @@ async fn main() -> Result<()> {
                                     power = read_power_state();
                                     power.idle_label = idle.tier().label();
                                     power.ram_sleeps = idle.suspend_count();
+                                    power.update_mode_active = update_mode.is_active();
                                     fb.set_brightness(if power.docked && !dock_bright {
                                         cfg.display.dock_brightness
                                     } else {
@@ -822,6 +875,26 @@ async fn main() -> Result<()> {
                             continue;
                         }
 
+                        if matches!(view, ScreenView::UpdateMode) {
+                            if ui::update_mode::hit_test(ex, ey) == Some(UpdateModeHit::Exit) {
+                                exit_update_mode(
+                                    &mut update_mode,
+                                    &mut power,
+                                    &mut wifi_power_save,
+                                    rt.is_busy(),
+                                    &mut next_power_tick,
+                                );
+                                vibrate_ui_ms(18, prefs.haptics_enabled);
+                                view = ScreenView::Clock(face);
+                                transient_banner = Some((
+                                    "UPDATE MODE OFF".into(),
+                                    Instant::now() + Duration::from_secs(2),
+                                ));
+                                dirty = true;
+                            }
+                            continue;
+                        }
+
                         if matches!(view, ScreenView::KeyCard) {
                             if let Some(hit) = ui::nfc::hit_test(ex, ey) {
                                 match hit {
@@ -859,6 +932,15 @@ async fn main() -> Result<()> {
 
                         InputEvent::TouchDown
                     }
+                    InputEvent::BottomDown => {
+                        wake_bottom = was_off;
+                        bottom_sleep_deadline = None;
+                        continue;
+                    }
+                    InputEvent::BottomUp if wake_bottom => {
+                        wake_bottom = false;
+                        continue;
+                    }
                     InputEvent::BottomUp if matches!(view, ScreenView::Quick { .. }) => {
                         view = ScreenView::Clock(face);
                         dirty = true;
@@ -866,6 +948,25 @@ async fn main() -> Result<()> {
                     }
                     e => e,
                 };
+
+                // Update Mode exit via Bottom button (wake presses already swallowed above)
+                if matches!(view, ScreenView::UpdateMode) && !was_off && matches!(ev, InputEvent::BottomUp) {
+                    exit_update_mode(
+                        &mut update_mode,
+                        &mut power,
+                        &mut wifi_power_save,
+                        rt.is_busy(),
+                        &mut next_power_tick,
+                    );
+                    vibrate_ui_ms(18, prefs.haptics_enabled);
+                    view = ScreenView::Clock(face);
+                    transient_banner = Some((
+                        "UPDATE MODE OFF".into(),
+                        Instant::now() + Duration::from_secs(2),
+                    ));
+                    dirty = true;
+                    continue;
+                }
 
                 // Bubble Level, KeyCard & Notice
                 if matches!(
@@ -938,6 +1039,22 @@ async fn main() -> Result<()> {
                                     let _ = fb.set_power(false);
                                     graceful_poweroff();
                                 }
+                                ActionOutcome::EnterUpdateMode => {
+                                    enter_update_mode(
+                                        &mut update_mode,
+                                        &mut idle,
+                                        &mut power,
+                                        &mut update_ip,
+                                        &mut wifi_power_save,
+                                        &mut menu,
+                                        &mut view,
+                                        &mut next_power_tick,
+                                        &cfg,
+                                        prefs.haptics_enabled,
+                                    );
+                                    dirty = true;
+                                    continue;
+                                }
                                 ActionOutcome::Toggled => {
                                     vibrate_ui_ms(18, prefs.haptics_enabled);
                                     if wifi::is_enabled() || ble_is_enabled() {
@@ -946,6 +1063,7 @@ async fn main() -> Result<()> {
                                     power = read_power_state();
                                     power.idle_label = idle.tier().label();
                                     power.ram_sleeps = idle.suspend_count();
+                                    power.update_mode_active = update_mode.is_active();
                                 }
                                 ActionOutcome::Saved => {
                                     vibrate_ui_ms(15, prefs.haptics_enabled);
@@ -1223,6 +1341,7 @@ async fn main() -> Result<()> {
                             ScreenView::Level(_)
                             | ScreenView::Notice { .. }
                             | ScreenView::Settings(_)
+                            | ScreenView::UpdateMode
                             | ScreenView::Timer(_)
                             | ScreenView::Shutdown => {}
                         }
@@ -1541,9 +1660,31 @@ async fn main() -> Result<()> {
                 let effective_banner = transient_banner
                     .as_ref()
                     .map(|(s, _)| s.as_str())
-                    .or_else(|| if batt_level >= BatteryLevel::Low { Some("LOW BATTERY") } else { None });
+                    .or_else(|| {
+                        if update_mode.is_active() {
+                            Some(if update_mode.ssh_connected() {
+                                "UPDATE · SSH ACTIVE"
+                            } else {
+                                "UPDATE MODE · SSH"
+                            })
+                        } else if batt_level >= BatteryLevel::Low {
+                            Some("LOW BATTERY")
+                        } else {
+                            None
+                        }
+                    });
                 let active_pair = translator.pair(&cfg.translator.pairs);
                 let pair_badge = active_pair.badge();
+                let update_snap = if update_mode.is_active() {
+                    Some(update_mode.snapshot(
+                        uptime_secs_now(),
+                        power.wifi_up,
+                        update_ip.clone(),
+                        anim_tick,
+                    ))
+                } else {
+                    None
+                };
                 let ctx = RenderContext {
                     power: &power,
                     power_saver: prefs.power_saver.is_some(),
@@ -1554,6 +1695,7 @@ async fn main() -> Result<()> {
                     translator: &translator,
                     active_pair,
                     key_card: &key_card,
+                    update_mode: update_snap.as_ref(),
                 };
                 let pix = renderer.render(&view, &ctx);
                 fb.present(pix, rot);
@@ -1572,8 +1714,56 @@ async fn main() -> Result<()> {
                 power = read_power_state();
                 power.idle_label = idle.tier().label();
                 power.ram_sleeps = idle.suspend_count();
+                power.update_mode_active = update_mode.is_active();
                 let ai_busy = rt.is_busy();
-                sync_wifi_power_save(&mut wifi_power_save, power.wifi_up, !power.docked && !ai_busy);
+                sync_wifi_power_save(
+                    &mut wifi_power_save,
+                    power.wifi_up,
+                    !power.docked && !ai_busy && !update_mode.is_active(),
+                );
+
+                // Poll Update Mode status, deploy progress, and auto-timeout
+                let mut ssh_conn_cached: Option<bool> = None;
+                if update_mode.is_active() {
+                    let ssh_conn = has_active_ssh_session();
+                    ssh_conn_cached = Some(ssh_conn);
+                    let new_ip = if power.wifi_up {
+                        wlan_ip_label()
+                    } else {
+                        "None".into()
+                    };
+                    if new_ip != update_ip {
+                        update_ip = new_ip;
+                        dirty = true;
+                    }
+                    match update_mode.tick(uptime_secs_now(), ssh_conn) {
+                        UpdateModeTick::TimedOut => {
+                            exit_update_mode(
+                                &mut update_mode,
+                                &mut power,
+                                &mut wifi_power_save,
+                                ai_busy,
+                                &mut next_power_tick,
+                            );
+                            if matches!(view, ScreenView::UpdateMode) {
+                                view = ScreenView::Clock(face);
+                            }
+                            if fb.is_on() {
+                                transient_banner = Some((
+                                    "UPDATE TIMED OUT".into(),
+                                    Instant::now() + Duration::from_secs(3),
+                                ));
+                            }
+                            dirty = true;
+                        }
+                        UpdateModeTick::Active => {
+                            if fb.is_on() && matches!(view, ScreenView::UpdateMode) {
+                                dirty = true;
+                            }
+                        }
+                        UpdateModeTick::Inactive => {}
+                    }
+                }
 
                 // Replace persistent ntpd daemon with a one-shot sync on dock when Wi-Fi is up (max once / 12h)
                 if power.docked
@@ -1655,6 +1845,8 @@ async fn main() -> Result<()> {
                 // Auto-sleep in wrist mode when idle
                 let sleep_secs = if matches!(view, ScreenView::KeyCard) {
                     cfg.display.wrist_sleep_secs.max(60)
+                } else if matches!(view, ScreenView::UpdateMode) {
+                    cfg.display.wrist_sleep_secs.max(30)
                 } else {
                     cfg.display.wrist_sleep_secs
                 };
@@ -1666,20 +1858,24 @@ async fn main() -> Result<()> {
                     && !(matches!(view, ScreenView::Settings(_)) && menu.connecting())
                     && last_activity.elapsed() >= Duration::from_secs(sleep_secs)
                 {
-                    menu.close();
-                    translator.phase = TranslatePhase::Idle;
-                    view = ScreenView::Clock(face);
+                    if !matches!(view, ScreenView::UpdateMode) {
+                        menu.close();
+                        translator.phase = TranslatePhase::Idle;
+                        view = ScreenView::Clock(face);
+                    }
                     let _ = fb.set_power(false);
                 }
 
                 // Tiered Auto-Idle state machine (radios sleep + opt-in RAM suspend)
                 let now_idle = Instant::now();
                 let mem_sleep_on = cfg.idle.suspend_enabled || suspend_ram_enabled();
-                let ssh_active = if !power.docked && !fb.is_on() {
-                    has_active_ssh_session()
-                } else {
-                    false
-                };
+                let ssh_active = ssh_conn_cached.unwrap_or_else(|| {
+                    if !power.docked && !fb.is_on() {
+                        has_active_ssh_session()
+                    } else {
+                        false
+                    }
+                });
                 let next_timer_in = timer.map(|dl| dl.saturating_duration_since(now_idle));
                 let action = idle.evaluate(IdleInputs {
                     now: now_idle,
@@ -1687,6 +1883,7 @@ async fn main() -> Result<()> {
                     screen_on: fb.is_on(),
                     turn_busy: rt.is_busy(),
                     ssh_active,
+                    update_mode: update_mode.is_active(),
                     menu_connecting: matches!(view, ScreenView::Settings(_)) && menu.connecting(),
                     nfc_active: nfc_session.is_some(),
                     level_active: level_task.is_some(),
@@ -1737,7 +1934,10 @@ async fn main() -> Result<()> {
                 }
 
                 let sched_now = Instant::now();
-                let poll_at = sched_now + idle.poll_interval(sched_now);
+                let mut poll_at = sched_now + idle.poll_interval(sched_now);
+                if fb.is_on() && matches!(view, ScreenView::UpdateMode) {
+                    poll_at = poll_at.min(sched_now + Duration::from_secs(1));
+                }
                 next_power_tick = idle
                     .next_transition_deadline(
                         prefs.auto_idle_enabled,
@@ -1749,6 +1949,58 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_update_mode(
+    update_mode: &mut UpdateModeManager,
+    idle: &mut IdlePolicy,
+    power: &mut PowerState,
+    update_ip: &mut String,
+    wifi_power_save: &mut Option<bool>,
+    menu: &mut settings::Menu,
+    view: &mut ScreenView,
+    next_power_tick: &mut Instant,
+    cfg: &Config,
+    haptics_enabled: bool,
+) {
+    let now = Instant::now();
+    update_mode.activate_state(
+        uptime_secs_now(),
+        cfg.idle.update_mode_timeout_secs,
+        !wifi::is_enabled(),
+        hw::switches::ssh_always_on(),
+    );
+    idle.request_radios_wake(now);
+    tokio::task::spawn_blocking(start_runtime_services);
+    sync_wifi_power_save(wifi_power_save, power.wifi_up, false);
+    power.update_mode_active = true;
+    if power.wifi_up {
+        *update_ip = wlan_ip_label();
+    } else {
+        *update_ip = "None".into();
+    }
+    vibrate_ui_ms(22, haptics_enabled);
+    menu.close();
+    *view = ScreenView::UpdateMode;
+    *next_power_tick = now + Duration::from_secs(1);
+    eprintln!("[update-mode] entered (Wi-Fi + transient dropbear starting)");
+}
+
+fn exit_update_mode(
+    update_mode: &mut UpdateModeManager,
+    power: &mut PowerState,
+    wifi_power_save: &mut Option<bool>,
+    ai_busy: bool,
+    next_power_tick: &mut Instant,
+) {
+    if let Some(rec) = update_mode.deactivate_state() {
+        tokio::task::spawn_blocking(move || stop_runtime_services(&rec));
+    }
+    power.update_mode_active = false;
+    sync_wifi_power_save(wifi_power_save, power.wifi_up, !power.docked && !ai_busy);
+    *next_power_tick = Instant::now() + Duration::from_secs(1);
+    eprintln!("[update-mode] exited (normal Auto-Idle resumed)");
 }
 
 fn wake_radios_if_needed(idle: &mut IdlePolicy, now: Instant, next_power_tick: &mut Instant) {

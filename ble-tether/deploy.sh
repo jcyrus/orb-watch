@@ -25,9 +25,12 @@ fi
 
 BIN="target/aarch64-unknown-linux-musl/release/orb-ble-tether"
 echo "[2/3] Streaming $BIN ($(du -h "$BIN" | cut -f1)) to root@${WATCH_IP}..."
-ssh "root@${WATCH_IP}" 'mkdir -p /etc/orb-ble && cat > /usr/local/bin/orb-ble-tether.new && chmod 755 /usr/local/bin/orb-ble-tether.new && mv /usr/local/bin/orb-ble-tether.new /usr/local/bin/orb-ble-tether && (killall orb-ble-tether 2>/dev/null || true)' < "$BIN"
+if ! ssh -o ConnectTimeout=8 "root@${WATCH_IP}" 'if [ -f /run/orb-watch/update-mode ]; then echo "30 Uploading ble-tether" > /run/orb-watch/update-progress; fi; mkdir -p /etc/orb-ble && cat > /usr/local/bin/orb-ble-tether.new && chmod 755 /usr/local/bin/orb-ble-tether.new && mv /usr/local/bin/orb-ble-tether.new /usr/local/bin/orb-ble-tether && (if [ -f /run/orb-watch/update-mode ]; then echo "75 Restarting ble-tether" > /run/orb-watch/update-progress; fi) && (killall orb-ble-tether 2>/dev/null || true)' < "$BIN"; then
+    echo "hint: enable Settings -> System -> Ready for Update on the watch first" >&2
+    exit 1
+fi
 
 echo "[3/3] Waiting for alpine-init supervisor to respawn orb-ble-tether..."
 sleep 3
-ssh "root@${WATCH_IP}" "ps | grep '[o]rb-ble-tether' || true"
+ssh -o ConnectTimeout=8 "root@${WATCH_IP}" "if [ -f /run/orb-watch/update-mode ]; then echo '100 ble-tether updated' > /run/orb-watch/update-progress; fi; ps | grep '[o]rb-ble-tether' || true"
 echo "Deployed! Watch logs with: ssh root@${WATCH_IP} tail -f /tmp/orb-ble-tether.log"

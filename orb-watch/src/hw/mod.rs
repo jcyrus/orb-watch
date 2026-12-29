@@ -5,3 +5,4 @@ pub mod input;
 pub mod nfc;
 pub mod power;
 pub mod switches;
+pub mod update_mode;

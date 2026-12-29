@@ -3,11 +3,11 @@ use crate::{
     hw::{
         power::PowerState,
         switches::{
-            ble_is_enabled, ble_status_label, deep_idle_enabled, gps_hub_enabled,
-            gps_status_label, nfc_enabled, nfc_status_label, set_ble_enabled,
-            set_deep_idle_enabled, set_gps_hub_enabled, set_nfc_enabled, set_ssh_enabled,
-            set_suspend_ram_enabled, ssh_enabled, suspend_ram_enabled, toggle_power_saver,
-            wlan_ip_label, PowerSaverSnapshot,
+            ble_is_enabled, ble_status_label, deep_idle_enabled, dropbear_running,
+            gps_hub_enabled, gps_status_label, nfc_enabled, nfc_status_label, set_ble_enabled,
+            set_deep_idle_enabled, set_gps_hub_enabled, set_nfc_enabled, set_suspend_ram_enabled,
+            ssh_always_on, suspend_ram_enabled, toggle_power_saver, wlan_ip_label,
+            PowerSaverSnapshot,
         },
     },
     wifi::{self, Network},
@@ -254,6 +254,7 @@ pub enum ActionOutcome {
     None,
     Toggled,
     Saved,
+    EnterUpdateMode,
     PowerOff,
     Closed,
 }
@@ -356,7 +357,7 @@ impl Menu {
             Page::HardwareInfo(origin) => {
                 self.cursor = match origin {
                     InfoOrigin::Hardware => 10,
-                    InfoOrigin::System => 0,
+                    InfoOrigin::System => 1,
                 };
                 self.page = match origin {
                     InfoOrigin::Hardware => Page::Hardware,
@@ -397,7 +398,7 @@ impl Menu {
                 false
             }
             Page::ConfirmPowerOff => {
-                self.cursor = 1;
+                self.cursor = 2;
                 self.page = Page::System;
                 false
             }
@@ -431,7 +432,7 @@ impl Menu {
             Page::Hardware => 11,
             Page::Display => 3,
             Page::Bluetooth => 2,
-            Page::System => 2,
+            Page::System => 3,
             Page::Networks => self.networks.len() + 1,
             _ => 1,
         }
@@ -527,7 +528,9 @@ impl Menu {
                     format!("{vol_pct}%")
                 };
 
-                let sys_sub = if power.battery_known && power.voltage_mv > 0 {
+                let sys_sub = if power.update_mode_active {
+                    "Update Mode ON".to_string()
+                } else if power.battery_known && power.voltage_mv > 0 {
                     format!(
                         "{}% · {:.2}V",
                         power.battery_pct,
@@ -583,7 +586,6 @@ impl Menu {
                 let bt_on = ble_is_enabled();
                 let gps_on = gps_hub_enabled();
                 let nfc_on = nfc_enabled();
-                let ssh_on = ssh_enabled();
                 let haptics_on = prefs.haptics_enabled;
                 let auto_idle_on = prefs.auto_idle_enabled;
                 let deep_on = deep_idle_enabled();
@@ -655,16 +657,15 @@ impl Menu {
                             },
                         },
                         SettingsRow {
-                            title: "SSH Server".into(),
-                            subtitle: if ssh_on {
-                                "Port 22 active".into()
+                            title: "Ready for Update".into(),
+                            subtitle: if power.update_mode_active {
+                                "Active · Tap to view".into()
+                            } else if ssh_always_on() {
+                                "SSH always-on flag".into()
                             } else {
-                                "Off".into()
+                                "Wi-Fi + SSH (15m)".into()
                             },
-                            control: RowControl::Toggle {
-                                on: ssh_on,
-                                accent: TEAL,
-                            },
+                            control: RowControl::Chevron,
                         },
                         SettingsRow {
                             title: "Haptics".into(),
@@ -762,6 +763,15 @@ impl Menu {
                 section: "SYSTEM".into(),
                 items: vec![
                     SettingsRow {
+                        title: "Ready for Update".into(),
+                        subtitle: if power.update_mode_active {
+                            "Active · Tap to view".into()
+                        } else {
+                            "Wi-Fi + SSH (15m)".into()
+                        },
+                        control: RowControl::Chevron,
+                    },
+                    SettingsRow {
                         title: "Hardware Info".into(),
                         subtitle: "Status & rails".into(),
                         control: RowControl::Chevron,
@@ -815,7 +825,9 @@ impl Menu {
                     ),
                     (
                         "SSH :22".into(),
-                        if ssh_enabled() {
+                        if power.update_mode_active {
+                            "Update Mode".into()
+                        } else if dropbear_running() {
                             "Active".into()
                         } else {
                             "Off".into()
@@ -1011,17 +1023,7 @@ impl Menu {
                         ActionOutcome::Toggled
                     }
                 }
-                6 => {
-                    let target = !ssh_enabled();
-                    if !set_ssh_enabled(target) {
-                        self.msg_title = "SSH SERVER".into();
-                        self.note = "SSH toggle failed".into();
-                        self.page = Page::Message;
-                        ActionOutcome::None
-                    } else {
-                        ActionOutcome::Toggled
-                    }
-                }
+                6 => ActionOutcome::EnterUpdateMode,
                 7 => {
                     prefs.haptics_enabled = !prefs.haptics_enabled;
                     save_prefs(c, prefs);
@@ -1107,15 +1109,18 @@ impl Menu {
                     ActionOutcome::None
                 }
             }
-            Page::System => {
-                if self.cursor == 0 {
+            Page::System => match self.cursor {
+                0 => ActionOutcome::EnterUpdateMode,
+                1 => {
                     self.cursor = 0;
                     self.page = Page::HardwareInfo(InfoOrigin::System);
-                } else {
-                    self.page = Page::ConfirmPowerOff;
+                    ActionOutcome::None
                 }
-                ActionOutcome::None
-            }
+                _ => {
+                    self.page = Page::ConfirmPowerOff;
+                    ActionOutcome::None
+                }
+            },
             Page::ConfirmPowerOff => ActionOutcome::PowerOff,
             Page::Dial { kind, from_shade } => {
                 let mut next = c.clone();
@@ -1370,18 +1375,34 @@ mod tests {
         assert!(matches!(menu.page, Page::Home));
         assert!(menu.back());
 
-        // Home -> System -> ConfirmPowerOff -> back to System -> back to Home
+        // Home -> System -> Ready for Update (item 0) -> Power Off (item 2) -> back to System -> back to Home
         let mut menu = Menu::default();
         menu.turn(-1); // System (index 5)
         menu.tap(&mut cfg, &mut prefs, tx.clone());
         assert!(matches!(menu.page, Page::System));
-        menu.turn(1); // Power Off
-        menu.tap(&mut cfg, &mut prefs, tx);
+        assert_eq!(
+            menu.tap(&mut cfg, &mut prefs, tx.clone()),
+            ActionOutcome::EnterUpdateMode
+        );
+        menu.turn(-1); // wraps to Power Off (item 2)
+        menu.tap(&mut cfg, &mut prefs, tx.clone());
         assert!(matches!(menu.page, Page::ConfirmPowerOff));
         assert!(!menu.back());
         assert!(matches!(menu.page, Page::System));
+        assert_eq!(menu.cursor, 2);
         assert!(!menu.back());
         assert!(matches!(menu.page, Page::Home));
+
+        // Hardware item 6 also enters Update Mode
+        let mut menu = Menu::default();
+        menu.tap(&mut cfg, &mut prefs, tx.clone()); // Hardware
+        for _ in 0..6 {
+            menu.turn(1);
+        }
+        assert_eq!(
+            menu.tap(&mut cfg, &mut prefs, tx),
+            ActionOutcome::EnterUpdateMode
+        );
     }
 
     #[test]

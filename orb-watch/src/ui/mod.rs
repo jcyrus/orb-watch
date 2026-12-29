@@ -5,11 +5,13 @@ pub mod nfc;
 pub mod settings;
 pub mod shade;
 pub mod translate;
+pub mod update_mode;
 
 use crate::config::LanguagePair;
 use crate::hw::fb::{HEIGHT, WIDTH};
 use crate::hw::nfc::KeyCardUiState;
 use crate::hw::power::PowerState;
+use crate::hw::update_mode::UpdateModeSnapshot;
 use crate::settings::SettingsView;
 use crate::translate::TranslatorState;
 use fontdue::Font;
@@ -46,6 +48,7 @@ pub enum ScreenView {
     Translate,
     Timer([String; 3]),
     Settings(SettingsView),
+    UpdateMode,
     Notice { title: String, body: String, hint: String },
     Quick {
         brightness: u32,
@@ -141,6 +144,7 @@ pub struct RenderContext<'a> {
     pub translator: &'a TranslatorState,
     pub active_pair: &'a LanguagePair,
     pub key_card: &'a KeyCardUiState,
+    pub update_mode: Option<&'a UpdateModeSnapshot>,
 }
 
 pub struct Renderer {
@@ -220,6 +224,21 @@ impl Renderer {
             }
             ScreenView::Settings(view) => {
                 settings::draw(&mut self.pixmap, &self.fonts, view);
+            }
+            ScreenView::UpdateMode => {
+                if let Some(snap) = ctx.update_mode {
+                    update_mode::draw(&mut self.pixmap, &self.fonts, snap);
+                } else {
+                    draw_text_centered(
+                        &mut self.pixmap,
+                        &self.fonts,
+                        "UPDATE MODE",
+                        180.,
+                        180.,
+                        20.,
+                        (116, 197, 178),
+                    );
+                }
             }
             ScreenView::Notice { title, body, hint } => {
                 draw_text_centered(&mut self.pixmap, &self.fonts, title, 180., 104., 19., (146, 195, 192));

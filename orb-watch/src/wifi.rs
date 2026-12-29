@@ -120,6 +120,24 @@ pub fn resume_runtime() {
     bringup_runtime();
 }
 
+/// Ensure Wi-Fi is up transiently for Update Mode without mutating `/etc/orb-watch/wifi-disabled`.
+/// Returns immediately if `wlan0` is already `up` with an IPv4 address so restarts during
+/// `deploy.sh` never disrupt an active SSH transfer.
+pub fn ensure_transient_up() {
+    let oper_up = fs::read_to_string("/sys/class/net/wlan0/operstate")
+        .map(|s| s.trim() == "up")
+        .unwrap_or(false);
+    if oper_up && crate::hw::switches::wlan_ip_label() != "None" {
+        return;
+    }
+    bringup_runtime();
+}
+
+/// Tear down transient Wi-Fi brought up for Update Mode without mutating user preference.
+pub fn teardown_transient() {
+    teardown_runtime();
+}
+
 pub fn set_enabled(enable: bool) -> Result<()> {
     if !enable {
         fs::create_dir_all("/etc/orb-watch")?;

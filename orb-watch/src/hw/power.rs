@@ -43,6 +43,8 @@ pub struct PowerState {
     pub idle_label: &'static str,
     /// Total completed Tier 3 RAM suspend cycles since daemon start.
     pub ram_sleeps: u32,
+    /// True while transient "Ready for Update" (Update Mode) is active.
+    pub update_mode_active: bool,
 }
 
 impl PowerState {
@@ -132,6 +134,7 @@ pub fn read_power_state() -> PowerState {
         current_ma,
         idle_label: "Active",
         ram_sleeps: 0,
+        update_mode_active: false,
     }
 }
 
