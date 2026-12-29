@@ -26,6 +26,8 @@ public enum FrameKind: UInt8, Sendable {
     case dnsResp = 0x13
     case ping = 0x20
     case pong = 0x21
+    case settings = 0x22
+    case settingsReply = 0x23
     case aiWarm = 0x30
     case aiStart = 0x31
     case aiAudioUp = 0x32

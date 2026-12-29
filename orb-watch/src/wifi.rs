@@ -329,3 +329,12 @@ pub fn join(n: Network, pass: String, cancel: &AtomicBool, progress: &impl Fn())
     }
     result
 }
+
+/// Query association without enabling Wi-Fi or triggering a scan.
+pub fn current_ssid() -> Option<String> {
+    let status = Control::open().ok()?.cmd("STATUS").ok()?;
+    if !status.lines().any(|s| s == "wpa_state=COMPLETED") {
+        return None;
+    }
+    status.lines().find_map(|s| s.strip_prefix("ssid=").map(str::to_owned))
+}

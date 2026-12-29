@@ -32,6 +32,9 @@ public struct DiscoveredWatch: Identifiable, Equatable {
 }
 
 final class BLECentralBridge: NSObject, ObservableObject {
+    let companion = Companion()
+    private var verified = false
+    private var readEncryptedPSM = false
     @Published var status: BridgeStatus = .notPaired
     @Published var stats: MuxStats = MuxStats()
     @Published var pairedWatchName: String?
@@ -70,6 +73,19 @@ final class BLECentralBridge: NSObject, ObservableObject {
     override init() {
         super.init()
         pairedWatchName = UserDefaults.standard.string(forKey: pairedNameKey)
+        companion.select(UserDefaults.standard.string(forKey: pairedIdKey) ?? "")
+        companion.transmit = { [weak self] frames, id in
+            self?.bleQueue.async { [weak self] in
+                guard let self, self.verified, self.targetPeripheral?.identifier.uuidString == id,
+                      let pump = self.streamPump else { return }
+                for frame in frames {
+                    if let encoded = try? frame.encode() {
+                        pump.enqueueWrite(encoded, highPriority: false)
+                        self.router.noteTxBytes(encoded.count)
+                    }
+                }
+            }
+        }
         router = MuxRouter(
             sendFrame: { [weak self] frame in
                 self?.sendMuxFrame(frame, highPriority: false)
@@ -145,7 +161,10 @@ final class BLECentralBridge: NSObject, ObservableObject {
             let name = peripheral.name ?? "orb-watch"
             UserDefaults.standard.set(watchId.uuidString, forKey: self.pairedIdKey)
             UserDefaults.standard.set(name, forKey: self.pairedNameKey)
-            DispatchQueue.main.async { self.pairedWatchName = name }
+            DispatchQueue.main.async {
+                self.pairedWatchName = name
+                self.companion.select(watchId.uuidString)
+            }
             self.connectPeripheral(peripheral)
         }
     }
@@ -174,11 +193,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
                 }
             } else {
                 self.restorePairedOrWait()
-                if self.targetPeripheral == nil,
-                   let connected = self.centralManager.retrieveConnectedPeripherals(withServices: [self.serviceUUID]).first
-                {
-                    self.connectPeripheral(connected)
-                } else if self.targetPeripheral?.state != .connected,
+                if self.targetPeripheral?.state != .connected,
                           UserDefaults.standard.string(forKey: self.pairedIdKey) != nil
                 {
                     self.startReconnectScanFallback()
@@ -201,6 +216,7 @@ final class BLECentralBridge: NSObject, ObservableObject {
             UserDefaults.standard.removeObject(forKey: self.pairedNameKey)
             DispatchQueue.main.async {
                 self.pairedWatchName = nil
+                self.companion.select("")
                 self.status = .notPaired
                 self.isScanning = false
             }
@@ -255,7 +271,9 @@ final class BLECentralBridge: NSObject, ObservableObject {
             }
             return
         }
-        if let connected = centralManager.retrieveConnectedPeripherals(withServices: [serviceUUID]).first {
+        if let connected = centralManager.retrieveConnectedPeripherals(withServices: [serviceUUID]).first(where: {
+            $0.identifier.uuidString == UserDefaults.standard.string(forKey: pairedIdKey)
+        }) {
             connectPeripheral(connected)
             return
         }
@@ -311,6 +329,8 @@ final class BLECentralBridge: NSObject, ObservableObject {
     }
 
     private func closeL2CAP() {
+        verified = false
+        DispatchQueue.main.async { self.companion.disconnect() }
         pingTimer?.cancel()
         pingTimer = nil
         streamPump?.stop()
@@ -325,11 +345,13 @@ final class BLECentralBridge: NSObject, ObservableObject {
     private func startKeepaliveTimer() {
         pingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-        timer.schedule(deadline: .now() + 10, repeating: 20)
+        timer.schedule(deadline: .now(), repeating: 20)
         timer.setEventHandler { [weak self] in
             guard let self, self.streamPump != nil else { return }
             self.pingSeq &+= 1
-            self.sendMuxFrame(.ping(seq: self.pingSeq, batteryPct: 0))
+            var ping = MuxFrame.ping(seq: self.pingSeq, batteryPct: 0)
+            ping.payload.append(contentsOf: "ORB1".utf8)
+            self.sendMuxFrame(ping)
         }
         timer.resume()
         pingTimer = timer
@@ -365,7 +387,9 @@ extension BLECentralBridge: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         appendLog("Restored CBCentralManager state in background")
         if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-           let first = peripherals.first
+           let first = peripherals.first(where: {
+               $0.identifier.uuidString == UserDefaults.standard.string(forKey: pairedIdKey)
+           })
         {
             targetPeripheral = first
             first.delegate = self
@@ -410,8 +434,7 @@ extension BLECentralBridge: CBCentralManagerDelegate {
         }
         if isFallbackScanning {
             let savedId = UserDefaults.standard.string(forKey: pairedIdKey)
-            let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-            if peripheral.identifier.uuidString == savedId || localName == "orb-watch" {
+            if peripheral.identifier.uuidString == savedId {
                 cancelReconnectFallback()
                 UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: pairedIdKey)
                 appendLog("Fallback scan matched \(name)")
@@ -421,10 +444,12 @@ extension BLECentralBridge: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard peripheral === targetPeripheral else { return }
         cancelReconnectFallback()
         l2capRetryCount = 0
         appendLog("Connected to \(peripheral.name ?? "orb-watch")")
         DispatchQueue.main.async { self.status = .connectedWakingL2CAP }
+        readEncryptedPSM = false
         psmChar = nil
         wakeChar = nil
         timeSyncChar = nil
@@ -432,6 +457,7 @@ extension BLECentralBridge: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === targetPeripheral else { return }
         appendLog("Connect failed: \(error?.localizedDescription ?? "unknown")")
         closeL2CAP()
         if UserDefaults.standard.string(forKey: pairedIdKey) != nil {
@@ -440,6 +466,7 @@ extension BLECentralBridge: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral === targetPeripheral else { return }
         appendLog("Disconnected: \(error?.localizedDescription ?? "clean")")
         closeL2CAP()
         if UserDefaults.standard.string(forKey: pairedIdKey) != nil {
@@ -489,6 +516,7 @@ extension BLECentralBridge: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral === targetPeripheral else { return }
         if let error {
             appendLog("Char update error (\(characteristic.uuid)): \(error.localizedDescription)")
             if characteristic.uuid == psmCharUUID {
@@ -501,6 +529,7 @@ extension BLECentralBridge: CBPeripheralDelegate {
         }
         guard let value = characteristic.value else { return }
         if characteristic.uuid == psmCharUUID, value.count >= 2 {
+            readEncryptedPSM = true
             psm = UInt16(value[0]) | (UInt16(value[1]) << 8)
             appendLog("Read L2CAP SPSM = 0x\(String(psm, radix: 16))")
             openL2CAPIfReady()
@@ -528,7 +557,8 @@ extension BLECentralBridge: CBPeripheralDelegate {
             }
             return
         }
-        guard let channel else { return }
+        guard let channel, peripheral === targetPeripheral,
+              peripheral.identifier.uuidString == UserDefaults.standard.string(forKey: pairedIdKey) else { return }
         l2capRetryCount = 0
         l2capChannel = channel
         decoder.reset()
@@ -536,18 +566,30 @@ extension BLECentralBridge: CBPeripheralDelegate {
             channel: channel,
             onBytes: { [weak self] data in
                 guard let self else { return }
-                self.router.noteRxBytes(data.count)
-                do {
-                    let frames = try self.decoder.push(data)
-                    for frame in frames {
-                        if frame.kind.isAi {
-                            self.aiRelay.handleIncomingFrame(frame)
-                        } else {
-                            self.router.handleIncomingFrame(frame)
+                self.bleQueue.async { [self] in
+                    guard self.l2capChannel === channel else { return }
+                    self.router.noteRxBytes(data.count)
+                    do {
+                        let frames = try self.decoder.push(data)
+                        for frame in frames {
+                            if frame.kind == .pong {
+                                let id = peripheral.identifier.uuidString
+                                self.verified = self.readEncryptedPSM && frame.payload.count >= 12
+                                    && frame.payload[9] == 1 && frame.payload[11] == 1
+                                let verified = self.verified
+                                DispatchQueue.main.async { self.companion.receivePong(frame.payload, id: id, verified: verified) }
+                            }
+                            if frame.kind == .settingsReply && self.verified {
+                                DispatchQueue.main.async { self.companion.receive(frame) }
+                            } else if frame.kind.isAi {
+                                self.aiRelay.handleIncomingFrame(frame, trusted: self.verified)
+                            } else {
+                                self.router.handleIncomingFrame(frame)
+                            }
                         }
+                    } catch {
+                        self.appendLog("Mux decode error: \(error)")
                     }
-                } catch {
-                    self.appendLog("Mux decode error: \(error)")
                 }
             },
             onWriteDrain: { [weak self] in
@@ -555,7 +597,8 @@ extension BLECentralBridge: CBPeripheralDelegate {
             },
             onClosed: { [weak self] reason in
                 guard let self else { return }
-                self.bleQueue.async {
+                self.bleQueue.async { [self] in
+                    guard self.l2capChannel === channel else { return }
                     self.appendLog("L2CAP stream closed: \(reason)")
                     self.closeL2CAP()
                     if self.targetPeripheral?.state == .connected {

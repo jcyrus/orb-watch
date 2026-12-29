@@ -2,6 +2,7 @@ mod ai_relay;
 mod bcm43012;
 mod ble;
 mod mux;
+mod companion;
 mod net;
 mod wifi_coord;
 
@@ -97,8 +98,8 @@ fn read_battery_pct() -> u8 {
     fs::read_to_string("/sys/class/power_supply/battery/capacity")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(100)
-        .clamp(0, 100) as u8
+        .filter(|v| (0..=100).contains(v))
+        .unwrap_or(255) as u8
 }
 
 fn read_docked() -> bool {
@@ -191,7 +192,6 @@ async fn main() -> Result<()> {
     let (ai_ble_reset_tx, ai_ble_reset_rx) = mpsc::channel::<bool>(16);
     let (telemetry_tx, mut telemetry_rx) = tokio::sync::watch::channel(BleTelemetry::default());
     let (l2cap_open_tx, l2cap_open_rx) = tokio::sync::watch::channel(false);
-    let (battery_tx, battery_rx) = tokio::sync::watch::channel(read_battery_pct());
     let (route_mode_tx, route_mode_rx) = tokio::sync::watch::channel(net::BleRouteMode::Off);
     let boost_notify = Arc::new(tokio::sync::Notify::new());
     let repair_flag = Arc::new(AtomicBool::new(false));
@@ -283,7 +283,6 @@ async fn main() -> Result<()> {
             from_ble_rx,
             to_ble_tx,
             ble_reset_rx,
-            battery_rx,
             route_mode_rx,
         )
         .await
@@ -340,7 +339,6 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             _ = tokio::time::sleep(next_cadence) => {
-                let _ = battery_tx.send(read_battery_pct());
                 let tel = telemetry_rx.borrow().clone();
                 let _ = l2cap_open_tx.send(tel.l2cap_open);
                 let wifi_up = read_wifi_up();
