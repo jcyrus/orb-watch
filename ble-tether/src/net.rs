@@ -500,7 +500,6 @@ impl NetEngine {
         frame: Frame,
         out_frames: &mut Vec<Frame>,
         tun_tx_packets: &mut Vec<Vec<u8>>,
-        battery_pct: u8,
     ) {
         match frame.kind {
             FrameKind::TcpOpenAck => {
@@ -566,7 +565,7 @@ impl NetEngine {
             }
             FrameKind::Ping => {
                 if let Ok((seq, _)) = parse_ping_pong(&frame.payload) {
-                    out_frames.push(Frame::pong(seq, battery_pct));
+                    out_frames.push(Frame::pong(seq, crate::read_battery_pct()));
                 }
             }
             _ => {}
@@ -1010,7 +1009,6 @@ pub async fn run_net_loop(
     mut from_ble_rx: mpsc::Receiver<Frame>,
     to_ble_tx: mpsc::Sender<Frame>,
     mut ble_reset_rx: mpsc::Receiver<bool>,
-    battery_rx: tokio::sync::watch::Receiver<u8>,
     mut route_mode_rx: tokio::sync::watch::Receiver<BleRouteMode>,
 ) -> Result<()> {
     let tun = linux_tun::TunDevice::open_and_configure()?;
@@ -1034,8 +1032,7 @@ pub async fn run_net_loop(
                 engine.on_tun_packet(pkt_buf[..n].to_vec(), &mut out_frames);
             }
             Some(frame) = from_ble_rx.recv() => {
-                let bat = *battery_rx.borrow();
-                engine.on_ble_frame(frame, &mut out_frames, &mut tun_tx, bat);
+                engine.on_ble_frame(frame, &mut out_frames, &mut tun_tx);
             }
             Some(connected) = ble_reset_rx.recv() => {
                 if !connected {
@@ -1115,7 +1112,6 @@ mod tests {
             Frame::new(FrameKind::DnsResp, out[0].stream_id, vec![0xAB, 0xCD, 0x81, 0x80]),
             &mut out,
             &mut tun_tx,
-            90,
         );
         assert_eq!(tun_tx.len(), 1);
         let reply_info = extract_ipv4_udp(&tun_tx[0]).expect("valid reply packet");

@@ -5,7 +5,8 @@ import UIKit
 
 private struct AiStartConfig: Decodable {
     let mode: String
-    let api_key: String
+    var api_key: String
+    let feature: String?
     let model: String
     let voice: String?
     let system_prompt: String
@@ -56,15 +57,15 @@ final class AiRelay {
     init(sendFrame: @escaping (MuxFrame) -> Void, log: @escaping (String) -> Void) {
         self.sendFrame = sendFrame
         self.log = log
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.waitsForConnectivity = false
         self.session = URLSession(configuration: config)
     }
 
-    func handleIncomingFrame(_ frame: MuxFrame) {
+    func handleIncomingFrame(_ frame: MuxFrame, trusted: Bool = false) {
         queue.async { [weak self] in
-            self?.processFrame(frame)
+            self?.processFrame(frame, trusted: trusted)
         }
     }
 
@@ -80,7 +81,7 @@ final class AiRelay {
         }
     }
 
-    private func processFrame(_ frame: MuxFrame) {
+    private func processFrame(_ frame: MuxFrame, trusted: Bool) {
         switch frame.kind {
         case .aiWarm:
             // Touch session so DNS/TCP/TLS stack is warm before PTT audio arrives.
@@ -99,7 +100,15 @@ final class AiRelay {
             }
             startFragments.removeValue(forKey: frame.streamId)
             do {
-                let cfg = try JSONDecoder().decode(AiStartConfig.self, from: acc)
+                var cfg = try JSONDecoder().decode(AiStartConfig.self, from: acc)
+                if trusted {
+                    let slot = Credential(rawValue: cfg.feature ?? "") ?? (cfg.mode == "rest_text" ? .translate : .shared)
+                    cfg.api_key = slot.effective ?? cfg.api_key
+                }
+                guard !cfg.api_key.isEmpty, !cfg.api_key.hasPrefix("REPLACE_") else {
+                    sendFrame(.aiEnd(streamId: frame.streamId, status: 1, error: "Set API key in OrbBridge and pair with passcode"))
+                    return
+                }
                 startSession(streamId: frame.streamId, cfg: cfg)
             } catch {
                 log("AI relay invalid AiStart JSON: \(error.localizedDescription)")
@@ -457,10 +466,11 @@ final class AiRelay {
 
     private func failSession(_ s: SessionState, message: String) {
         guard !s.closed else { return }
-        log("AI session \(s.id) failed: \(message)")
+        let safe = message.replacingOccurrences(of: s.cfg.api_key, with: "[redacted]")
+        log("AI session \(s.id) failed")
         sessions.removeValue(forKey: s.id)
         teardownSession(s)
-        sendFrame(.aiEnd(streamId: s.id, status: 1, error: message))
+        sendFrame(.aiEnd(streamId: s.id, status: 1, error: safe))
         endBackgroundAssertionIfIdle()
     }
 

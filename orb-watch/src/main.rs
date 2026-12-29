@@ -4,6 +4,7 @@ mod config;
 mod hw;
 mod level;
 mod settings;
+mod remote;
 mod translate;
 mod ui;
 mod wifi;
@@ -173,6 +174,10 @@ async fn main() -> Result<()> {
     let mut app_origin = AppOrigin::Clock;
 
     let (level_tx, mut level_rx) = mpsc::channel(1);
+    let mut companion_events = companion_socket().map_err(|err| {
+        eprintln!("[companion] UI events disabled: {err}");
+    }).ok();
+    let mut event = [0u8; 2049];
     let mut wake_touch = false;
     let mut wake_bottom = false;
     let mut shade_origin = 0;
@@ -326,6 +331,91 @@ async fn main() -> Result<()> {
         .min();
 
         tokio::select! {
+            result = async { companion_events.as_ref().unwrap().recv_from(&mut event).await }, if companion_events.is_some() => {
+                if let Ok((n, ref sender)) = result {
+                    if let Some(path) = sender.as_pathname().filter(|path| path.parent() == Some(std::path::Path::new("/run/orb-ble"))) {
+                        let to = path.to_path_buf();
+                        let Some(req) = remote::Request::parse(&event[..n]) else {
+                            remote::reply(to,serde_json::json!({"error":"Invalid settings request."}));
+                            continue;
+                        };
+                        let busy = shutdown_at.is_some() || rt.is_busy() || menu.connecting();
+                        if let Err(e) = req.allowed(update_mode.is_active(),has_active_ssh_session(),busy) {
+                            remote::reply(to,serde_json::json!({"error":e}));
+                            continue;
+                        }
+                        if req.action=="nfc" && nfc_session.is_some() {
+                            remote::reply(to,serde_json::json!({"error":"Close NFC on the watch first."}));
+                            continue;
+                        }
+                        let disconnects = matches!(req.action.as_str(),"powerOff"|"bluetoothOff"|"repair")
+                            || (req.action=="saver" && req.value==Some(1));
+                        if disconnects {
+                            remote::reply(to.clone(),serde_json::json!({"disconnecting":true}));
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            if req.action=="powerOff" {
+                                let _=fb.set_power(false);
+                                graceful_poweroff();
+                            }
+                        }
+                        if let Err(e)=req.apply(&mut cfg,&mut prefs){
+                            remote::reply(to,serde_json::json!({"error":e}));
+                            continue;
+                        }
+                        if req.action=="update" && (req.value==Some(1)) != update_mode.is_active(){
+                            if req.value==Some(1) {
+                                enter_update_mode(&mut update_mode,&mut idle,&mut power,&mut update_ip,
+                                    &mut wifi_power_save,&mut menu,&mut view,&mut next_power_tick,&cfg,prefs.haptics_enabled);
+                            } else {
+                                exit_update_mode(&mut update_mode,&mut power,&mut wifi_power_save,false,&mut next_power_tick);
+                                if matches!(view,ScreenView::UpdateMode){view=ScreenView::Clock(face);}
+                            }
+                        }
+                        if !matches!(req.action.as_str(),"read"|"scan"|"join"|"wifi"){
+                            volume=cfg.audio.speaker_volume;
+                            translator.pair_index=prefs.translate_pair.min(cfg.translator.pairs.len().saturating_sub(1));
+                            translator.output=if prefs.translate_voice {TranslateOutput::Voice} else {TranslateOutput::Text};
+                            if fb.is_active() {
+                                fb.set_brightness(if power.docked && !dock_bright {cfg.display.dock_brightness} else {cfg.display.wrist_brightness});
+                            }
+                            dirty=true;
+                        }
+                        if !disconnects {
+                            remote::finish(to,req,remote::snapshot(&cfg,&prefs,&power,&update_mode));
+                        }
+                        continue;
+                    }
+                }
+                match result.map(|(n,_)| &event[..n]) {
+                    Ok(b"deck") => {
+                        if let Some(session) = &nfc_session {
+                            key_card.deck = load_card_deck();
+                            session.set_url(&key_card.deck.current().url);
+                            dirty = true;
+                        }
+                    }
+                    Ok(b"done") if transient_banner.as_ref().is_some_and(|(s, _)| s.starts_with("BLE ")) => {
+                        transient_banner = None;
+                        dirty = true;
+                    }
+                    Ok(pin) if pin.len() == 6 && pin.iter().all(u8::is_ascii_digit) && shutdown_at.is_none() => {
+                        last_activity = Instant::now();
+                        doze_suspend_at = None;
+                        let _ = fb.set_power(true);
+                        fb.set_brightness(cfg.display.wrist_brightness);
+                        view = ScreenView::Clock(face);
+                        let banner = format!("BLE {}", String::from_utf8_lossy(pin));
+                        transient_banner = Some((banner, Instant::now() + Duration::from_secs(25)));
+                        vibrate_ms(80);
+                        dirty = true;
+                    }
+                    Err(err) => {
+                        eprintln!("[companion] UI events disabled: {err}");
+                        companion_events = None;
+                    }
+                    _ => {}
+                }
+            }
             Some(point) = level_rx.recv(), if matches!(view, ScreenView::Level(_)) => {
                 view = ScreenView::Level(Some(point));
                 dirty = true;
@@ -1876,7 +1966,9 @@ async fn main() -> Result<()> {
                 }
 
                 // Auto-sleep (or enter AOD) in wrist mode when idle
-                let sleep_secs = if matches!(view, ScreenView::KeyCard) {
+                let sleep_secs = if transient_banner.as_ref().is_some_and(|(text, _)| text.starts_with("BLE ")) {
+                    cfg.display.wrist_sleep_secs.max(25)
+                } else if matches!(view, ScreenView::KeyCard) {
                     cfg.display.wrist_sleep_secs.max(60)
                 } else if matches!(view, ScreenView::UpdateMode) {
                     cfg.display.wrist_sleep_secs.max(30)
@@ -2198,6 +2290,9 @@ fn step_nfc_card(
     delta: i32,
     haptics_enabled: bool,
 ) {
+    let Ok(lock) = std::fs::File::open("/etc/orb-watch") else { return; };
+    if lock.lock().is_err() { return; }
+    st.deck = load_card_deck();
     st.deck.step(delta);
     save_card_deck(&st.deck);
     if let Some(s) = session {
@@ -2406,7 +2501,7 @@ async fn start_assistant_turn(
         Ok((mic, mic_rx)) => {
             let (audio_tx, audio_rx) = mpsc::unbounded_channel();
             let (ai_tx, ai_rx) = mpsc::channel(32);
-            let ai_cfg = cfg.ai.clone();
+            let mut ai_cfg = cfg.ai.clone();
 
             rt.ai_task = Some(tokio::spawn(async move {
                 let use_ble_relay = if wait_for_net {
@@ -2423,12 +2518,16 @@ async fn start_assistant_turn(
                 } else {
                     initial_ble_relay
                 };
+                if !use_ble_relay && ai_cfg.provider != "groq" {
+                    apply_watch_key(&mut ai_cfg, "assistant");
+                }
                 let res = match ai_cfg.provider.as_str() {
                     "groq" => ai::groq::run_ptt_turn(&ai_cfg, audio_rx, ai_tx.clone()).await,
                     _ if use_ble_relay => {
                         ai::ble_relay::run_relay_live_turn(
                             &ai_cfg,
                             &TurnOptions::default(),
+                            "assistant",
                             audio_rx,
                             ai_tx.clone(),
                         )
@@ -2543,7 +2642,7 @@ async fn start_translate_turn(
             let (ai_tx, ai_rx) = mpsc::channel(32);
             let pair = translator.pair(&cfg.translator.pairs).clone();
             let output = translator.output;
-            let ai_cfg = cfg.ai.clone();
+            let mut ai_cfg = cfg.ai.clone();
             let trans_cfg = cfg.translator.clone();
 
             rt.ai_task = Some(tokio::spawn(async move {
@@ -2561,6 +2660,9 @@ async fn start_translate_turn(
                 } else {
                     initial_ble_relay
                 };
+                if !use_ble_relay {
+                    apply_watch_key(&mut ai_cfg, "translate");
+                }
                 let res = match output {
                     TranslateOutput::Voice => {
                         let opts = TurnOptions {
@@ -2571,6 +2673,7 @@ async fn start_translate_turn(
                             ai::ble_relay::run_relay_live_turn(
                                 &ai_cfg,
                                 &opts,
+                                "translate",
                                 audio_rx,
                                 ai_tx.clone(),
                             )
@@ -2670,4 +2773,24 @@ fn short_error_label(err: &str) -> String {
     } else {
         err.trim().chars().take(54).collect()
     }
+}
+
+fn apply_watch_key(cfg: &mut config::AiConfig, feature: &str) {
+    if let Ok(raw) = std::fs::read("/etc/orb-watch/companion-keys.json") {
+        if let Ok(keys) = serde_json::from_slice::<serde_json::Value>(&raw) {
+            if let Some(value) = keys[feature].as_str() {
+                cfg.api_key = value.to_owned();
+            }
+        }
+    }
+}
+
+fn companion_socket() -> std::io::Result<tokio::net::UnixDatagram> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = "/run/orb-watch/companion.sock";
+    std::fs::create_dir_all("/run/orb-watch")?;
+    let _ = std::fs::remove_file(path);
+    let socket = tokio::net::UnixDatagram::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(socket)
 }

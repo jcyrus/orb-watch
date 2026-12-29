@@ -7,7 +7,7 @@
 //!   - `TimeSync`     `6E400004-...` (Write, encrypted) -> `[u64 epoch_ms LE, i32 tz_offset_sec LE]`
 //! - L2CAP CoC on SPSM `0x0081` carrying binary `mux::Frame`s.
 
-use crate::bcm43012;
+use crate::{bcm43012, companion, mux::FrameKind};
 use crate::mux::{Frame, FrameDecoder};
 use anyhow::{Context, Result};
 use bt_hci::controller::ExternalController;
@@ -496,7 +496,7 @@ pub async fn run_ble_local(
         HostResources::new();
     let stack = trouble_host::new(controller, &mut resources)
         .register_l2cap_spsm(L2CAP_SPSM)
-        .set_io_capabilities(IoCapabilities::NoInputNoOutput)
+        .set_io_capabilities(IoCapabilities::DisplayOnly)
         .build();
 
     let mut bonds = load_bonds(bond_path);
@@ -714,7 +714,11 @@ pub async fn run_ble_local(
                                 log::info!("BLE disconnected: {reason:?}");
                                 break;
                             }
+                            GattConnectionEvent::PassKeyDisplay(key) => {
+                                companion::notify_watch(format!("{:06}", key.value()).as_bytes());
+                            }
                             GattConnectionEvent::PairingComplete { security_level, bond } => {
+                                companion::notify_watch(b"done");
                                 log::info!("pairing complete: {security_level:?}, bonded={}", bond.is_some());
                                 if let Some(b) = bond {
                                     bonds.retain(|x| x.identity != b.identity);
@@ -918,7 +922,10 @@ pub async fn run_ble_local(
 
                 // Dedicated uncancellable RX task: L2capChannelReader::receive() is NOT cancel-safe
                 // because `trouble-host` pops the SDU before awaiting async credit `flow_control()`.
+                let (replies, mut settings_rx) = mpsc::channel(96);
                 let rx_fut = async {
+                    let mut transfer = companion::Transfer::default();
+                    let limit = Arc::new(tokio::sync::Semaphore::new(1));
                     let mut decoder = FrameDecoder::default();
                     let mut l2cap_rx_buf = [0u8; 2048];
                     loop {
@@ -937,6 +944,33 @@ pub async fn run_ble_local(
                                 match decoder.push(&l2cap_rx_buf[..n]) {
                                     Ok(frames) => {
                                         for f in frames {
+                                            if matches!(f.kind, FrameKind::Ping | FrameKind::Settings) {
+                                                let trusted = conn.is_bonded_peer() && matches!(
+                                                    conn.security_level(),
+                                                    Ok(trouble_host::connection::SecurityLevel::EncryptedAuthenticated)
+                                                );
+                                                if f.kind == FrameKind::Settings {
+                                                    if trusted {
+                                                        let id = f.stream_id;
+                                                        if let Some(bytes) = transfer.receive(f) {
+                                                            if let Ok(permit) = limit.clone().try_acquire_owned() {
+                                                                let tx = replies.clone();
+                                                                tokio::spawn(async move {
+                                                                    let _permit = permit;
+                                                                    companion::respond(id, bytes, tx).await;
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                    continue;
+                                                }
+                                                if f.payload.get(9..) == Some(b"ORB1") {
+                                                    if let Ok((seq, _)) = crate::mux::parse_ping_pong(&f.payload) {
+                                                        let _ = replies.try_send(companion::telemetry(seq, trusted));
+                                                    }
+                                                    continue;
+                                                }
+                                            }
                                             let res = if f.kind.is_ai() {
                                                 ai_from_ble_tx.send(f).await
                                             } else {
@@ -1073,6 +1107,7 @@ pub async fn run_ble_local(
                                         }
                                         None
                                     }
+                                    Some(frame) = settings_rx.recv() => Some(frame),
                                     Some(frame) = ai_to_ble_rx.recv() => Some(frame),
                                     Some(frame) = to_ble_rx.recv() => Some(frame),
                                     _ = rx_activity_notify.notified() => {
@@ -1096,7 +1131,11 @@ pub async fn run_ble_local(
                                                 log::info!("BLE disconnected: {reason:?}");
                                                 break L2capSessionExit::BleDisconnected;
                                             }
+                                            GattConnectionEvent::PassKeyDisplay(key) => {
+                                                companion::notify_watch(format!("{:06}", key.value()).as_bytes());
+                                            }
                                             GattConnectionEvent::PairingComplete { security_level, bond } => {
+                                                companion::notify_watch(b"done");
                                                 log::info!("pairing complete: {security_level:?}, bonded={}", bond.is_some());
                                                 if let Some(b) = bond {
                                                     bonds.retain(|x| x.identity != b.identity);

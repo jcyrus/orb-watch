@@ -74,6 +74,7 @@ pub fn warm_ble_link() {
 
 #[derive(Serialize)]
 struct AiStartPayload<'a> {
+    feature: &'a str,
     mode: &'a str,
     api_key: &'a str,
     model: &'a str,
@@ -87,18 +88,17 @@ struct AiStartPayload<'a> {
 pub async fn run_relay_live_turn(
     cfg: &AiConfig,
     opts: &TurnOptions,
+    feature: &str,
     audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
-    if cfg.api_key.is_empty() || cfg.api_key.starts_with("REPLACE_") {
-        bail!("Set ai.api_key in /etc/orb-watch.toml");
-    }
     let system_prompt = opts
         .system_prompt
         .as_deref()
         .unwrap_or(&cfg.system_prompt);
     let payload = serde_json::to_vec(&AiStartPayload {
         mode: "live",
+        feature,
         api_key: &cfg.api_key,
         model: &cfg.model,
         voice: Some(&cfg.voice),
@@ -116,11 +116,9 @@ pub async fn run_relay_rest_text_turn(
     audio_in_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     events_tx: mpsc::Sender<AiEvent>,
 ) -> Result<()> {
-    if api_key.is_empty() || api_key.starts_with("REPLACE_") {
-        bail!("Set ai.api_key in /etc/orb-watch.toml");
-    }
     let payload = serde_json::to_vec(&AiStartPayload {
         mode: "rest_text",
+        feature: "translate",
         api_key,
         model,
         voice: None,

@@ -53,7 +53,40 @@ ssh root@<watch-ip> 'cat > /sbin/alpine-init.new && chmod 755 /sbin/alpine-init.
 1. Generate `ios-bridge/OrbBridge.xcodeproj` with `xcodegen generate --spec ios-bridge/project.yml` (`brew install xcodegen`), then open it in Xcode.
 2. Select target **OrbBridge -> Signing & Capabilities**, choose your Apple Developer Team (and customize the Bundle Identifier if needed), and confirm **Background Modes -> Uses Bluetooth LE accessories** is checked.
 3. Build & run onto your iPhone over USB/Wi-Fi.
-4. Tap **Pair orb-watch** in `OrbBridge` and accept the iOS Bluetooth pairing prompt.
+4. Update both watch binaries before making a new pairing. Install `orb-watch` first so it can show the passcode requested by the new `orb-ble-tether`.
+5. Keep the watch awake, tap **Find a watch** in OrbBridge, select the nearby device and enter the six digits displayed on the watch. Only pair with a watch you recognize.
+6. If an existing pairing can tether but shows a passcode warning, forget the watch in OrbBridge and in iPhone Bluetooth settings. Choose **Settings → Bluetooth Pair → Re-pair iPhone** on the watch, then pair again. Clearing the watch bond also disconnects a previously paired phone. Sync any pending cards before changing a working pairing.
+
+### Companion features
+
+- **Share** loads the active deck after a verified connection. Edit up to 32 web, phone or email cards. Selecting a card changes the local preview. Tap **Sync changes to watch** to commit. To pick up a bezel change, refresh. If the watch changed during editing, either reload its deck or explicitly replace it with the iPhone version. The watch keeps its NFC UID.
+- **Battery** stores up to 30 days of readings locally per watch. Samples come from the existing 20-second keepalive, saved on changes or about every five minutes. Disconnected periods have no backfill. A legacy tether cannot distinguish charging from discharge and can report 100% for a sensor read failure. Update the tether before interpreting trends. Alerts require notification permission and a live reading.
+- **Settings → AI Services** stores Gemini keys in the device-only iPhone Keychain. A feature override takes priority over the shared key. Without a phone key, the relay can still use the original watch configuration. The model-access test contacts Gemini without audio. It does not validate each model or voice.
+- **Copy keys to watch** replaces the standalone Gemini overrides in `/etc/orb-watch/companion-keys.json` (mode 0600, unencrypted at rest). This is optional. Remove the copies before handing off a watch. Removing a copy restores the original watch configuration. Forgetting a watch, changing a phone key or removing a copy does not revoke the provider key. The BLE relay continues to accept legacy watch-supplied keys. The separate Groq assistant configuration is unaffected.
+- **Offline Languages** describes future work. Voice translation still requires internet access.
+
+### Settings protocol v1
+
+OrbBridge appends ASCII `ORB1` to the 9-byte PING. An updated tether returns the usual PONG plus three bytes for version (1), charging (0 off, 1 charging or full, 2 unknown), and bonded authenticated encryption (0 or 1). An unknown battery level is 255. The phone also requires a successful encrypted PSM read and a matching saved peripheral. Older tethers return the short PONG, so OrbBridge sends them no settings commands.
+
+Settings requests (0x22) and replies (0x23) use the stream ID as request ID. Each payload starts with the zero-based fragment number and a final flag, followed by up to 900 bytes of UTF-8 JSON. Reassembly is bounded to 64 KiB per request. The phone waits up to 12 seconds for confirmation. Operations are `get`, `set` (base plus replacement deck), `copy` (effective feature keys) and `remove`. Responses exclude credentials. Deck writes compare the last read deck under an exclusive directory lock before atomic replacement. The tether signals changes and pairing codes over a private local datagram socket at `/run/orb-watch/companion.sock`. When NFC is open the watch refreshes its deck on a change notification. Otherwise it reads the deck on the next open. Battery telemetry reads the sensor on a PING without a separate battery polling loop.
+
+### Remote watch settings
+
+Open **Watch → Watch settings** or **Settings → Watch settings** after updating both watch binaries and pairing with a passcode. The first update must still be enabled on the watch. The management path uses the existing authenticated Bluetooth link even if Wi-Fi is off. Docking keeps the radios awake when enabled. A disconnected watch cannot be awakened by the phone.
+
+- Open the screen or pull to refresh to request a snapshot. Cached values are read-only after disconnect. Scanning is explicit. Network passwords go only to the watch for joining, never into the settings snapshot or the iPhone cache.
+- Use **Ready for Update** on a trusted network. Wait for the watch to report its Wi-Fi association, IPv4 address and SSH service, then tap the IP to copy. This indicates local service status, not a connectivity test from the deployment computer. Status refreshes every six seconds while the page is visible in update mode. Stop it manually after SSH disconnects or let it time out.
+- Power Saver shuts off Bluetooth along with other radios. Power Saver, turning Bluetooth off, clearing the bond and power-off require confirmation and can require physical access to recover. The reply acknowledges acceptance before disconnection. Network changes and disconnecting actions are blocked while updating or during an active SSH session.
+
+Byte 12 of the extended PONG advertises remote support (1). Missing capability keeps remote controls unavailable. The settings request uses `op=remote` and a named action. The authenticated tether passes it through the local companion socket. Wi-Fi operations run off the UI loop and use the existing watch supplicant. Remote requests allow 40 seconds for a response. Replies contain only the settings snapshot and optional network list, an error, or a disconnect acknowledgement.
+
+### Companion hardware checks
+
+1. Confirm the watch displays a passcode and that an earlier unauthenticated bond cannot edit settings. Reconnect with the iPhone locked.
+2. Sync several long links, verify an NFC read and turn the bezel during a pending edit. Confirm the conflict prompt. Disconnect mid-transfer, then reconnect and refresh.
+3. Verify charging transitions, battery history gaps, low-battery notifications and history clearing.
+4. Test Assistant, Translate Voice and Translate Text over BLE with no configured watch key. Copy keys deliberately, test standalone Wi-Fi, then remove the copies and verify fallback. Check that diagnostics contain no keys.
 
 ---
 

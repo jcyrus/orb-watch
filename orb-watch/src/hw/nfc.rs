@@ -107,7 +107,10 @@ pub fn save_card_deck(deck: &NfcCardDeck) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(deck) {
-        let _ = fs::write(CARDS_STORE_PATH, format!("{json}\n"));
+        let tmp = format!("{CARDS_STORE_PATH}.local");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(tmp, CARDS_STORE_PATH);
+        }
     }
 }
 

@@ -172,7 +172,7 @@ final class MuxRouter {
             handleDnsQuery(streamId: frame.streamId, wire: frame.payload)
         case .pong:
             if frame.payload.count >= 9 {
-                stats.watchBatteryPct = frame.payload[8]
+                stats.watchBatteryPct = frame.payload[8] <= 100 ? frame.payload[8] : nil
                 emitStats()
             }
         case .ping:
